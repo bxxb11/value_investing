@@ -36,7 +36,7 @@ jobs:
           SMTP_PASSWORD: ${{ secrets.SMTP_PASSWORD }}
         run: |
           if [ "${{ github.event.inputs.dry_run }}" = "false" ] && [ -n "$BRIEFING_EMAIL_TO" ]; then
-            uv run python -m investment_agent daily-briefing
+            uv run python -m investment_agent daily-briefing --source auto
           else
-            uv run python -m investment_agent daily-briefing --dry-run
+            uv run python -m investment_agent daily-briefing --source auto --dry-run
           fi

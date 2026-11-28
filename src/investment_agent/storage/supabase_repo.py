@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from datetime import UTC, datetime
+from decimal import Decimal
 from typing import Any
 
 import httpx
@@ -9,11 +11,19 @@ import httpx
 from investment_agent.decisions.journal import DecisionLog
 from investment_agent.models.domain import (
     Account,
+    CashBalance,
     DataQualityIssue,
+    DataQualityReport,
+    DataQualitySeverity,
+    DataQualityStatus,
+    MarketPrice,
     PortfolioSnapshot,
+    Position,
     Transaction,
 )
 from investment_agent.pdi.models import PDIRecommendation
+from investment_agent.portfolio.aggregator import aggregate_positions
+from investment_agent.portfolio.reconciler import reconcile_portfolio
 from investment_agent.storage.repository import SupabaseConfig
 
 
@@ -35,12 +45,14 @@ class SupabasePortfolioRepository:
         self._client = client
 
     def _headers(self, *, prefer: str = "return=representation") -> dict[str, str]:
-        return {
+        headers = {
             "apikey": self.api_key,
-            "Authorization": f"Bearer {self.api_key}",
             "Content-Type": "application/json",
             "Prefer": prefer,
         }
+        if not self.api_key.startswith("sb_secret_"):
+            headers["Authorization"] = f"Bearer {self.api_key}"
+        return headers
 
     def _request(
         self,
@@ -185,3 +197,136 @@ class SupabasePortfolioRepository:
             "pre_trade_challenge_notes": entry.pre_trade_challenge_notes,
         }
         self._request("POST", "decision_logs", json_body=row, prefer="return=minimal")
+
+    def save_market_prices(self, prices: list[MarketPrice]) -> int:
+        """Upsert daily closing prices into ``market_prices``."""
+        if not prices:
+            return 0
+        rows = [mp.model_dump(mode="json") for mp in prices]
+        result = self._request(
+            "POST",
+            "market_prices",
+            json_body=rows,
+            params={"on_conflict": "symbol,price_date,source"},
+            prefer="resolution=merge-duplicates,return=representation",
+        )
+        return len(result) if isinstance(result, list) else len(rows)
+
+    def list_accounts(self, *, active_only: bool = True) -> list[Account]:
+        """Return accounts stored in Supabase."""
+        params: dict[str, str] = {"order": "account_id.asc"}
+        if active_only:
+            params["is_active"] = "eq.true"
+        rows = self._request("GET", "accounts", params=params) or []
+        return [Account.model_validate(row) for row in rows]
+
+    def list_transactions(self, *, limit: int = 1000) -> list[Transaction]:
+        """Return normalized ledger transactions ordered newest-first."""
+        rows = (
+            self._request(
+                "GET",
+                "transactions",
+                params={"order": "tx_date.desc,id.desc", "limit": str(limit)},
+            )
+            or []
+        )
+        return [Transaction.model_validate(row) for row in rows]
+
+    def latest_snapshot(
+        self,
+        *,
+        passed_only: bool = True,
+        active_brokers: list[str] | None = None,
+    ) -> tuple[int, PortfolioSnapshot] | None:
+        """Reconstruct the latest persisted PortfolioSnapshot along with its row ID."""
+        params: dict[str, str] = {"order": "as_of.desc,id.desc", "limit": "1"}
+        if passed_only:
+            params["dq_status"] = "neq.blocked"
+
+        snap_rows = self._request("GET", "portfolio_snapshots", params=params) or []
+        if not snap_rows:
+            return None
+
+        snap_row = snap_rows[0]
+        snapshot_id = int(snap_row["id"])
+        broker_filter = {b.lower() for b in active_brokers} if active_brokers else None
+
+        all_accounts = self.list_accounts(active_only=True)
+        accounts = (
+            [a for a in all_accounts if a.broker.value in broker_filter]
+            if broker_filter
+            else all_accounts
+        )
+
+        pos_rows = (
+            self._request(
+                "GET",
+                "positions",
+                params={"snapshot_id": f"eq.{snapshot_id}", "order": "id.asc"},
+            )
+            or []
+        )
+        positions = [Position.model_validate(r) for r in pos_rows]
+        if broker_filter:
+            positions = [p for p in positions if p.broker.value in broker_filter]
+
+        cash_rows = (
+            self._request(
+                "GET",
+                "cash_balances",
+                params={"snapshot_id": f"eq.{snapshot_id}", "order": "id.asc"},
+            )
+            or []
+        )
+        cash_balances = [CashBalance.model_validate(r) for r in cash_rows]
+        if broker_filter:
+            cash_balances = [c for c in cash_balances if c.broker.value in broker_filter]
+
+        dq_rows = (
+            self._request(
+                "GET",
+                "data_quality_logs",
+                params={"snapshot_id": f"eq.{snapshot_id}", "order": "id.asc"},
+            )
+            or []
+        )
+        dq_issues = [DataQualityIssue.model_validate(r) for r in dq_rows]
+
+        reconciliation = reconcile_portfolio(positions, cash_balances)
+        aggregated = aggregate_positions(positions, reconciliation.net_liquidation_value)
+
+        persisted_status = DataQualityStatus(snap_row["dq_status"])
+        has_critical = any(i.severity == DataQualitySeverity.CRITICAL for i in dq_issues)
+        dq_passed = persisted_status != DataQualityStatus.BLOCKED and not has_critical
+        checked_at = datetime.fromisoformat(str(snap_row["as_of"]).replace("Z", "+00:00"))
+        if checked_at.tzinfo is None:
+            checked_at = checked_at.replace(tzinfo=UTC)
+
+        dq_report = DataQualityReport(
+            passed=dq_passed,
+            status=persisted_status,
+            issues=dq_issues,
+            checked_at=checked_at,
+        )
+
+        basis_dates = snap_row.get("broker_basis_dates") or {}
+        if broker_filter and isinstance(basis_dates, dict):
+            basis_dates = {k: v for k, v in basis_dates.items() if k.lower() in broker_filter}
+
+        snapshot = PortfolioSnapshot(
+            as_of=checked_at,
+            accounts=accounts,
+            positions=positions,
+            aggregated_positions=aggregated,
+            cash_balances=cash_balances,
+            net_liquidation_value=reconciliation.net_liquidation_value,
+            invested_value=reconciliation.invested_value,
+            total_cash=reconciliation.total_cash,
+            net_external_contributions=Decimal(
+                str(snap_row.get("net_external_contributions", "0"))
+            ),
+            broker_basis_dates=basis_dates if isinstance(basis_dates, dict) else {},
+            reconciliation=reconciliation,
+            dq_report=dq_report,
+        )
+        return snapshot_id, snapshot

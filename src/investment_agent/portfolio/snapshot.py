@@ -21,6 +21,70 @@ from investment_agent.portfolio.reconciler import reconcile_portfolio
 from investment_agent.quality.gate import run_data_quality_gate
 
 
+def refresh_snapshot_with_market_prices(
+    base_snapshot: PortfolioSnapshot,
+    market_prices: list[MarketPrice],
+    *,
+    reference_date: date | None = None,
+    as_of: datetime | None = None,
+) -> PortfolioSnapshot:
+    """Re-price a persisted PortfolioSnapshot using fresh closing prices.
+
+    Preserves ``base_snapshot.broker_basis_dates`` (PRD §5.2 holdings basis date visibility)
+    and ``base_snapshot.net_external_contributions`` while running the full reconciliation and
+    P0 Data Quality Gate against ``market_prices``.
+    """
+    price_by_symbol: dict[str, MarketPrice] = {}
+    for mp in market_prices:
+        sym = mp.symbol.upper()
+        prev = price_by_symbol.get(sym)
+        if prev is None or mp.price_date > prev.price_date:
+            price_by_symbol[sym] = mp
+
+    refreshed_positions: list[Position] = []
+    for pos in base_snapshot.positions:
+        fresh = price_by_symbol.get(pos.symbol.upper())
+        if fresh is None:
+            refreshed_positions.append(pos)
+            continue
+        new_price = fresh.close_price
+        if pos.quantity is not None:
+            new_mv = (pos.quantity * new_price).quantize(Decimal("0.0001"))
+            new_pnl = (
+                (new_mv - (pos.quantity * pos.average_cost)).quantize(Decimal("0.0001"))
+                if pos.average_cost is not None
+                else pos.unrealized_pnl
+            )
+        else:
+            new_mv = pos.market_value
+            new_pnl = pos.unrealized_pnl
+        refreshed_positions.append(
+            pos.model_copy(
+                update={
+                    "market_price": new_price,
+                    "market_value": new_mv,
+                    "unrealized_pnl": new_pnl,
+                }
+            )
+        )
+
+    refreshed = build_portfolio_snapshot(
+        accounts=base_snapshot.accounts,
+        positions=refreshed_positions,
+        cash_balances=base_snapshot.cash_balances,
+        tax_lots=base_snapshot.tax_lots,
+        market_prices=market_prices,
+        as_of=as_of or base_snapshot.as_of,
+        reference_date=reference_date,
+    )
+    return refreshed.model_copy(
+        update={
+            "net_external_contributions": base_snapshot.net_external_contributions,
+            "broker_basis_dates": dict(base_snapshot.broker_basis_dates),
+        }
+    )
+
+
 def build_portfolio_snapshot(
     *,
     accounts: list[Account],

@@ -46,13 +46,10 @@ class DecisionLog(BaseModel):
                 raise ValueError(
                     "deferred_with_reminder decisions require a non-empty reminder_condition."
                 )
-        elif (
-            self.decision_state == DecisionState.REJECTED_WITH_REASON
-            and not (self.rejection_reason and self.rejection_reason.strip())
+        elif self.decision_state == DecisionState.REJECTED_WITH_REASON and not (
+            self.rejection_reason and self.rejection_reason.strip()
         ):
-            raise ValueError(
-                "rejected_with_reason decisions require a non-empty rejection_reason."
-            )
+            raise ValueError("rejected_with_reason decisions require a non-empty rejection_reason.")
         return self
 
 

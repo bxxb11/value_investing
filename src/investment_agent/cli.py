@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 from datetime import UTC, date, datetime
 from decimal import Decimal
@@ -15,9 +16,14 @@ import yaml
 from investment_agent.briefing.email_sender import EmailConfig, send_briefing_email
 from investment_agent.briefing.generator import generate_daily_briefing
 from investment_agent.config.constitution import (
+    InvestmentConstitution,
     ParameterStatus,
     load_constitution,
     save_constitution,
+)
+from investment_agent.data_sources.market_data import (
+    MarketDataProvider,
+    YFinanceMarketDataProvider,
 )
 from investment_agent.decisions.challenge import generate_pre_trade_challenge
 from investment_agent.decisions.journal import (
@@ -30,13 +36,24 @@ from investment_agent.ingestion.fidelity import (
     parse_fidelity_positions_csv,
     parse_fidelity_transactions_csv,
 )
+from investment_agent.ingestion.robin_stocks_client import (
+    fetch_robin_stocks_bundle,
+    interactive_login,
+)
 from investment_agent.ingestion.robinhood import (
     parse_robinhood_positions_csv,
     parse_robinhood_transactions_csv,
 )
+from investment_agent.ingestion.robinhood_live import normalize_robinhood_payload
+from investment_agent.ingestion.robinhood_mcp_client import (
+    RobinhoodMcpSyncClient,
+    load_payload_file,
+)
 from investment_agent.ingestion.transfers import detect_internal_transfers
+from investment_agent.mcp.readonly_proxy import ReadOnlyMcpProxy, resolve_upstream_command
 from investment_agent.models.domain import (
     Account,
+    AccountType,
     CashBalance,
     MarketPrice,
     PortfolioSnapshot,
@@ -44,7 +61,12 @@ from investment_agent.models.domain import (
 )
 from investment_agent.pdi.engine import evaluate_portfolio_decisions
 from investment_agent.pdi.models import FundamentalsStatus, ThesisRecord, ValuationAnchor
-from investment_agent.portfolio.snapshot import build_portfolio_snapshot
+from investment_agent.portfolio.snapshot import (
+    build_portfolio_snapshot,
+    refresh_snapshot_with_market_prices,
+)
+from investment_agent.storage.repository import SupabaseConfig
+from investment_agent.storage.supabase_repo import SupabasePortfolioRepository
 
 
 def _parse_cli_value(raw: str) -> Any:
@@ -176,6 +198,26 @@ def _build_snapshot_from_inputs(
     return snapshot, len(transfers.matched_pairs)
 
 
+def _extract_account_tax_types(constitution: InvestmentConstitution) -> dict[str, AccountType]:
+    param = constitution.parameters.get("account_tax_types")
+    if param is None or not isinstance(param.value, dict):
+        return {}
+    mapping: dict[str, AccountType] = {}
+    for key, val in param.value.items():
+        try:
+            mapping[str(key)] = AccountType(str(val))
+        except ValueError:
+            mapping[str(key)] = AccountType.UNKNOWN
+    return mapping
+
+
+def _build_supabase_repo() -> SupabasePortfolioRepository | None:
+    cfg = SupabaseConfig.from_env()
+    if cfg.url and cfg.service_role_key:
+        return SupabasePortfolioRepository(cfg)
+    return None
+
+
 def _cmd_reconcile(
     *,
     fidelity_positions: Path | None,
@@ -184,6 +226,10 @@ def _cmd_reconcile(
     robinhood_tx: Path | None,
     as_of_date: date | None,
 ) -> int:
+    if fidelity_positions is None and robinhood_positions is None:
+        raise ValueError(
+            "At least one of --fidelity-positions or --robinhood-positions is required."
+        )
     snapshot, transfer_pairs = _build_snapshot_from_inputs(
         fidelity_positions=fidelity_positions,
         robinhood_positions=robinhood_positions,
@@ -251,6 +297,143 @@ def _load_pdi_inputs(
     return sectors, theses, valuations
 
 
+def _cmd_robinhood_readonly_mcp(
+    *,
+    backend: str,
+    mode: str,
+    upstream_cmd: list[str] | None,
+) -> int:
+    cleaned_cmd = [arg for arg in (upstream_cmd or []) if arg != "--"]
+    cmd = resolve_upstream_command(backend=backend, mode=mode, custom_cmd=cleaned_cmd or None)
+    proxy = ReadOnlyMcpProxy()
+    return proxy.run_stdio(cmd)
+
+
+def _cmd_sync_robinhood(
+    *,
+    config_path: Path,
+    payload_json: Path | None,
+    backend: str,
+    mode: str,
+    upstream_cmd: list[str] | None,
+    save_supabase: bool | None,
+    live_prices: bool,
+    as_of_date: date | None,
+    market_provider: MarketDataProvider | None = None,
+    repo: SupabasePortfolioRepository | None = None,
+) -> int:
+    constitution = load_constitution(config_path)
+    account_types = _extract_account_tax_types(constitution)
+    snapshot_ts = (
+        datetime(as_of_date.year, as_of_date.month, as_of_date.day, 16, 0, tzinfo=UTC)
+        if as_of_date
+        else datetime.now(UTC)
+    )
+    ref_date = as_of_date or snapshot_ts.date()
+
+    if payload_json is not None:
+        raw_payload = load_payload_file(payload_json)
+        sync_source = f"payload:{payload_json.name}"
+    elif backend == "robin-stocks":
+        raw_payload = fetch_robin_stocks_bundle()
+        sync_source = "robin_stocks:readonly"
+    else:
+        cleaned_cmd = [arg for arg in (upstream_cmd or []) if arg != "--"]
+        with RobinhoodMcpSyncClient.for_backend(
+            backend=backend,
+            mode=mode,
+            custom_cmd=cleaned_cmd or None,
+        ) as client:
+            raw_payload = client.fetch_portfolio_bundle()
+        sync_source = f"mcp:{backend}:{mode}"
+
+    accounts, positions, cash_balances, raw_txs = normalize_robinhood_payload(
+        raw_payload,
+        as_of=snapshot_ts,
+        source=sync_source,
+        account_types=account_types,
+    )
+    dedup = deduplicate_transactions(raw_txs)
+    transfers = detect_internal_transfers(dedup.unique_transactions)
+
+    market_prices: list[MarketPrice] = []
+    if live_prices and positions:
+        provider = market_provider or YFinanceMarketDataProvider()
+        symbols = sorted({pos.symbol for pos in positions})
+        market_prices = provider.fetch_latest_prices(symbols)
+    else:
+        market_prices = [
+            MarketPrice(
+                symbol=pos.symbol,
+                price_date=ref_date,
+                close_price=pos.market_price,
+                source=sync_source,
+            )
+            for pos in positions
+            if pos.market_price is not None
+        ]
+
+    snapshot = build_portfolio_snapshot(
+        accounts=accounts,
+        positions=positions,
+        cash_balances=cash_balances,
+        transactions=transfers.transactions,
+        market_prices=market_prices,
+        extra_dq_issues=dedup.dq_issues,
+        as_of=snapshot_ts,
+        reference_date=ref_date,
+    )
+
+    active_repo = repo
+    if active_repo is None and save_supabase is not False:
+        active_repo = _build_supabase_repo()
+    should_save = (save_supabase is True) or (save_supabase is None and active_repo is not None)
+    if save_supabase is True and active_repo is None:
+        raise ValueError(
+            "--save-supabase requested, but SUPABASE_URL / SUPABASE_SERVICE_ROLE_KEY are not set."
+        )
+
+    snapshot_id: int | None = None
+    inserted_txs = 0
+    if should_save and active_repo is not None:
+        active_repo.upsert_accounts(accounts)
+        inserted_txs = active_repo.append_transactions(transfers.transactions)
+        snapshot_id = active_repo.save_snapshot(snapshot)
+        if market_prices:
+            active_repo.save_market_prices(market_prices)
+
+    print(
+        json.dumps(
+            {
+                "source": sync_source,
+                "as_of": snapshot.as_of.isoformat(),
+                "accounts": [a.account_id for a in snapshot.accounts],
+                "net_liquidation_value": str(snapshot.net_liquidation_value),
+                "invested_value": str(snapshot.invested_value),
+                "total_cash": str(snapshot.total_cash),
+                "transactions_parsed": len(transfers.transactions),
+                "transactions_inserted": inserted_txs,
+                "reconciliation_passed": snapshot.reconciliation.passed,
+                "dq_status": snapshot.dq_report.status.value,
+                "dq_passed": snapshot.dq_report.passed,
+                "saved_to_supabase": bool(should_save and active_repo is not None),
+                "snapshot_id": snapshot_id,
+                "aggregated_positions": [
+                    {
+                        "symbol": item.symbol,
+                        "total_quantity": str(item.total_quantity),
+                        "total_market_value": str(item.total_market_value),
+                        "weight_pct": str(item.weight_pct),
+                    }
+                    for item in snapshot.aggregated_positions
+                ],
+            },
+            indent=2,
+        )
+    )
+    return 0 if snapshot.dq_report.passed else 1
+
+
 def _cmd_daily_briefing(
     *,
     config_path: Path,
@@ -258,29 +441,88 @@ def _cmd_daily_briefing(
     valuations_path: Path | None,
     dry_run: bool,
     as_of_date: date | None,
+    source: str = "auto",
+    live_prices: bool | None = None,
+    market_provider: MarketDataProvider | None = None,
+    repo: SupabasePortfolioRepository | None = None,
 ) -> int:
     constitution = load_constitution(config_path)
     active = set(constitution.confirmed_baseline.active_brokers)
+    active_repo = repo if repo is not None else _build_supabase_repo()
 
-    fid_pos = samples_dir / "fidelity_positions_sample.csv" if "fidelity" in active else None
-    fid_tx = samples_dir / "fidelity_transactions_sample.csv" if "fidelity" in active else None
-    if "robinhood" in active:
-        rh_110k = samples_dir / "robinhood_110k_sample.csv"
-        rh_pos = rh_110k if rh_110k.exists() else samples_dir / "robinhood_positions_sample.csv"
-        rh_tx = samples_dir / "robinhood_transactions_sample.csv"
-    else:
-        rh_pos = None
-        rh_tx = None
+    snapshot: PortfolioSnapshot | None = None
+    snapshot_id: int | None = None
+    data_source = "csv"
 
-    snapshot, _ = _build_snapshot_from_inputs(
-        fidelity_positions=fid_pos,
-        robinhood_positions=rh_pos,
-        fidelity_tx=fid_tx,
-        robinhood_tx=rh_tx,
-        as_of_date=as_of_date or date(2026, 11, 27),
-    )
+    if source in {"auto", "supabase"}:
+        if active_repo is not None:
+            persisted = active_repo.latest_snapshot(
+                passed_only=True,
+                active_brokers=sorted(active),
+            )
+            if persisted is not None:
+                snapshot_id, snapshot = persisted
+                data_source = "supabase"
+            elif source == "supabase":
+                print(
+                    "No valid persisted snapshot found in Supabase for active brokers.",
+                    file=sys.stderr,
+                )
+                return 1
+        elif source == "supabase":
+            print(
+                "--source supabase requested, but SUPABASE_URL / SUPABASE_SERVICE_ROLE_KEY "
+                "are not configured.",
+                file=sys.stderr,
+            )
+            return 1
+
+    if snapshot is None:
+        fid_pos = samples_dir / "fidelity_positions_sample.csv" if "fidelity" in active else None
+        fid_tx = samples_dir / "fidelity_transactions_sample.csv" if "fidelity" in active else None
+        if "robinhood" in active:
+            rh_110k = samples_dir / "robinhood_110k_sample.csv"
+            rh_pos = rh_110k if rh_110k.exists() else samples_dir / "robinhood_positions_sample.csv"
+            rh_tx = samples_dir / "robinhood_transactions_sample.csv"
+        else:
+            rh_pos = None
+            rh_tx = None
+
+        snapshot, _ = _build_snapshot_from_inputs(
+            fidelity_positions=fid_pos,
+            robinhood_positions=rh_pos,
+            fidelity_tx=fid_tx,
+            robinhood_tx=rh_tx,
+            as_of_date=as_of_date or date(2026, 11, 27),
+        )
+        data_source = "csv"
 
     sectors, theses, valuations = _load_pdi_inputs(valuations_path)
+
+    use_live_prices = (data_source == "supabase") if live_prices is None else live_prices
+    if use_live_prices and snapshot.positions:
+        provider = market_provider or YFinanceMarketDataProvider()
+        symbols = sorted({pos.symbol for pos in snapshot.positions})
+        fetched_prices = provider.fetch_latest_prices(symbols)
+        missing_sectors = [sym for sym in symbols if sym not in sectors]
+        if missing_sectors:
+            fetched_sectors = provider.fetch_sectors(missing_sectors)
+            sectors = {**fetched_sectors, **sectors}
+        ref_date = as_of_date or date.today()
+        refresh_ts = (
+            datetime(ref_date.year, ref_date.month, ref_date.day, 16, 0, tzinfo=UTC)
+            if as_of_date
+            else datetime.now(UTC)
+        )
+        snapshot = refresh_snapshot_with_market_prices(
+            snapshot,
+            fetched_prices,
+            reference_date=ref_date,
+            as_of=refresh_ts,
+        )
+        if active_repo is not None and fetched_prices:
+            active_repo.save_market_prices(fetched_prices)
+
     pdi_result = evaluate_portfolio_decisions(
         snapshot,
         constitution,
@@ -288,13 +530,18 @@ def _cmd_daily_briefing(
         valuations=valuations,
         sector_by_symbol=sectors,
     )
+    if active_repo is not None and snapshot_id is not None and pdi_result.recommendations:
+        active_repo.save_recommendations(snapshot_id, pdi_result.recommendations)
+
     briefing = generate_daily_briefing(snapshot, pdi_result, constitution)
 
     email_sent = send_briefing_email(briefing, EmailConfig.from_env(), dry_run=dry_run)
     print(
         json.dumps(
             {
+                "data_source": data_source,
                 "active_brokers": sorted(active),
+                "broker_basis_dates": snapshot.broker_basis_dates,
                 "net_liquidation_value": str(snapshot.net_liquidation_value),
                 "dq_status": snapshot.dq_report.status.value,
                 "is_no_action": briefing.is_no_action,
@@ -407,11 +654,65 @@ def build_parser() -> argparse.ArgumentParser:
     upd_parser.add_argument("--reason", default="")
 
     rec_parser = subparsers.add_parser("reconcile", help="Parse and reconcile broker CSV exports")
-    rec_parser.add_argument("--fidelity-positions", type=Path, required=True)
-    rec_parser.add_argument("--robinhood-positions", type=Path, required=True)
+    rec_parser.add_argument("--fidelity-positions", type=Path, default=None)
+    rec_parser.add_argument("--robinhood-positions", type=Path, default=None)
     rec_parser.add_argument("--fidelity-tx", type=Path, default=None)
     rec_parser.add_argument("--robinhood-tx", type=Path, default=None)
     rec_parser.add_argument("--as-of", type=date.fromisoformat, default=None)
+
+    mcp_parser = subparsers.add_parser(
+        "robinhood-readonly-mcp",
+        help="Run a strictly read-only MCP stdio proxy in front of Robinhood MCP",
+    )
+    mcp_parser.add_argument(
+        "--backend",
+        choices=["robinhood-for-agents", "robinhood-mcp", "custom"],
+        default="robinhood-for-agents",
+    )
+    mcp_parser.add_argument(
+        "--mode",
+        choices=["standard", "web"],
+        default="standard",
+    )
+    mcp_parser.add_argument(
+        "--upstream-cmd",
+        nargs=argparse.REMAINDER,
+        default=None,
+    )
+
+    subparsers.add_parser(
+        "robinhood-login",
+        help="Interactive terminal login for robin_stocks (caches session token only)",
+    )
+
+    sync_parser = subparsers.add_parser(
+        "sync-robinhood",
+        help="Pull read-only Robinhood holdings/transactions and persist to Supabase",
+    )
+    sync_parser.add_argument(
+        "--config",
+        type=Path,
+        default=Path("config/investment_constitution.yaml"),
+    )
+    sync_parser.add_argument("--payload-json", type=Path, default=None)
+    sync_parser.add_argument(
+        "--backend",
+        choices=["robinhood-for-agents", "robinhood-mcp", "robin-stocks", "custom"],
+        default="robinhood-for-agents",
+    )
+    sync_parser.add_argument(
+        "--mode",
+        choices=["standard", "web"],
+        default="standard",
+    )
+    sync_parser.add_argument("--upstream-cmd", nargs=argparse.REMAINDER, default=None)
+    sync_parser.add_argument(
+        "--save-supabase",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+    )
+    sync_parser.add_argument("--live-prices", action="store_true")
+    sync_parser.add_argument("--as-of", type=date.fromisoformat, default=None)
 
     demo_parser = subparsers.add_parser("demo", help="Run Phase 1 demo on sample CSVs")
     demo_parser.add_argument("--samples-dir", type=Path, default=Path("data/samples"))
@@ -429,6 +730,16 @@ def build_parser() -> argparse.ArgumentParser:
         "--valuations",
         type=Path,
         default=Path("data/samples/valuations_sample.yaml"),
+    )
+    brief_parser.add_argument(
+        "--source",
+        choices=["auto", "csv", "supabase"],
+        default="auto",
+    )
+    brief_parser.add_argument(
+        "--live-prices",
+        action=argparse.BooleanOptionalAction,
+        default=None,
     )
     brief_parser.add_argument("--dry-run", action="store_true")
     brief_parser.add_argument("--as-of", type=date.fromisoformat, default=None)
@@ -473,7 +784,23 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _load_dotenv_if_present(dotenv_path: Path = Path(".env")) -> None:
+    """Populate unset environment variables from a local .env file if it exists."""
+    if os.environ.get("PYTEST_CURRENT_TEST") or not dotenv_path.is_file():
+        return
+    for raw_line in dotenv_path.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        key = key.strip()
+        value = value.strip().strip('"').strip("'")
+        if key and value and key not in os.environ:
+            os.environ[key] = value
+
+
 def main(argv: list[str] | None = None) -> int:
+    _load_dotenv_if_present()
     parser = build_parser()
     args = parser.parse_args(argv)
 
@@ -496,6 +823,35 @@ def main(argv: list[str] | None = None) -> int:
             robinhood_tx=args.robinhood_tx,
             as_of_date=args.as_of,
         )
+    if args.command == "robinhood-readonly-mcp":
+        return _cmd_robinhood_readonly_mcp(
+            backend=args.backend,
+            mode=args.mode,
+            upstream_cmd=args.upstream_cmd,
+        )
+    if args.command == "robinhood-login":
+        interactive_login()
+        print(
+            json.dumps(
+                {
+                    "status": "AUTHENTICATED",
+                    "message": "Robinhood session token cached locally (no password stored).",
+                },
+                indent=2,
+            )
+        )
+        return 0
+    if args.command == "sync-robinhood":
+        return _cmd_sync_robinhood(
+            config_path=args.config,
+            payload_json=args.payload_json,
+            backend=args.backend,
+            mode=args.mode,
+            upstream_cmd=args.upstream_cmd,
+            save_supabase=args.save_supabase,
+            live_prices=args.live_prices,
+            as_of_date=args.as_of,
+        )
     if args.command == "demo":
         samples: Path = args.samples_dir
         return _cmd_reconcile(
@@ -512,6 +868,8 @@ def main(argv: list[str] | None = None) -> int:
             valuations_path=args.valuations,
             dry_run=args.dry_run,
             as_of_date=args.as_of,
+            source=args.source,
+            live_prices=args.live_prices,
         )
     if args.command == "pre-trade-challenge":
         return _cmd_pre_trade_challenge(

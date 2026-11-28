@@ -12,6 +12,7 @@ dependencies = [
     "httpx>=0.28,<1.0",
     "pydantic>=2.10,<3.0",
     "pyyaml>=6.0,<7.0",
+    "robin-stocks>=3.4.0",
     "yfinance>=0.2.50",
 ]
 

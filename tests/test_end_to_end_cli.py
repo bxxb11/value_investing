@@ -64,7 +64,7 @@ def test_cli_demo_end_to_end() -> None:
 def test_cli_daily_briefing_and_pre_trade_challenge(tmp_path: Path) -> None:
     buf = StringIO()
     with patch("sys.stdout", buf):
-        exit_code = main(["daily-briefing", "--dry-run"])
+        exit_code = main(["daily-briefing", "--source", "csv", "--dry-run"])
     assert exit_code == 0
     payload = json.loads(buf.getvalue())
     assert payload["active_brokers"] == ["robinhood"]
