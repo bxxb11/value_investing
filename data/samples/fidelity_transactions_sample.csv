@@ -1,0 +1,9 @@
+Brokerage
+
+Run Date,Account,Account Number,Action,Symbol,Security Description,Type,Quantity,Price ($),Commission ($),Fees ($),Accrued Interest ($),Amount ($),Settlement Date
+11/20/2026,Individual Brokerage,Z10000001,ELECTRONIC FUNDS TRANSFER RECEIVED (Cash),,BANK DEPOSIT,Cash,,,,,,$15000.00,11/20/2026
+11/21/2026,Individual Brokerage,Z10000001,YOU BOUGHT VANGUARD S&P 500 ETF (VOO),VOO,VANGUARD S&P 500 ETF,Margin,10,$525.00,$0.00,$0.00,,-$5250.00,11/22/2026
+11/22/2026,Individual Brokerage,Z10000001,DIVIDEND RECEIVED MICROSOFT CORP (MSFT),MSFT,MICROSOFT CORP,Margin,,,,,,$166.00,11/22/2026
+11/23/2026,Individual Brokerage,Z10000001,ELECTRONIC FUNDS TRANSFER SENT TO ROBINHOOD (Cash),,OUTGOING ACH TRANSFER,Cash,,,,,,-$10000.00,11/23/2026
+
+"The data and information in this spreadsheet is provided to you solely for your use."

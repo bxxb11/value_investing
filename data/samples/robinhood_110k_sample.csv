@@ -1,0 +1,5 @@
+Account Number,Account Name,Symbol,Asset Type,Quantity,Average Cost,Current Price,Market Value,Total Return
+RH-9001,Robinhood Individual,VOO,etf,120,$470.00,$530.00,$63600.00,$7200.00
+RH-9001,Robinhood Individual,BRK.B,equity,35,$410.00,$460.00,$16100.00,$1750.00
+RH-9001,Robinhood Individual,MSFT,equity,50,$390.00,$420.00,$21000.00,$1500.00
+RH-9001,Robinhood Individual,CASH,cash,9300,$1.00,$1.00,$9300.00,$0.00

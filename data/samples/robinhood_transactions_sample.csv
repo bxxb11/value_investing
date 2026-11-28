@@ -1,0 +1,6 @@
+Activity Date,Process Date,Settle Date,Instrument,Description,Trans Code,Quantity,Price,Amount
+11/18/2026,11/18/2026,11/19/2026,BRK.B,"Berkshire Hathaway Inc.
+Class B Market Buy",Buy,10,$455.00,($4550.00)
+11/21/2026,11/21/2026,11/21/2026,VOO,"Vanguard S&P 500 ETF
+Quarterly Cash Dividend",CDIV,,,$145.50
+11/25/2026,11/25/2026,11/25/2026,,"ACH Deposit from Fidelity Z10000001",ACH,,,$10000.00

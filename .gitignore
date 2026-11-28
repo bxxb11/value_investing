@@ -1,0 +1,23 @@
+# Python & virtual environments
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.ruff_cache/
+dist/
+build/
+*.egg-info/
+
+# Local secrets & environment
+.env
+.env.local
+.env.*.local
+
+# Real user broker CSV imports (never commit personal portfolio exports)
+data/imports/
+*.local.csv
+
+# OS / IDE
+.DS_Store
+Thumbs.db

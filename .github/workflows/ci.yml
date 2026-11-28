@@ -1,0 +1,31 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  lint-and-test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+
+      - name: Set up Python 3.12 and dependencies
+        run: uv sync
+
+      - name: Run Ruff lint
+        run: uv run ruff check src tests
+
+      - name: Run Pytest suite
+        run: uv run pytest -v
+
+      - name: Validate constitution and run demo
+        run: |
+          uv run python -m investment_agent validate-constitution
+          uv run python -m investment_agent demo

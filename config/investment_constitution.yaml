@@ -1,0 +1,109 @@
+version: "1.0"
+updated_at: "2026-11-27T23:15:00-08:00"
+execution_mode: "RECOMMEND_ONLY"
+
+confirmed_baseline:
+  brokers:
+    - fidelity
+    - robinhood
+  active_brokers:
+    - robinhood
+  portfolio_scale_usd: 300000
+  active_portfolio_scale_usd: 110000
+  risk_profile: moderate
+  alpha_budget_policy: V1_NO_FIXED_ALLOCATION_OBSERVATION_ONLY
+  interaction_mode: OPTION_C_CHAT_MVP_THEN_WEB_PHASE2
+  delivery_channel: email
+  data_sources:
+    prices: yfinance
+    fundamentals: sec_edgar
+  storage:
+    primary_db: supabase_postgresql
+    companion_sheet: google_sheets
+  priorities:
+    - rank: 1
+      name: long_term_capital_appreciation
+      description: Compounding via disciplined core allocation and intrinsic value anchor.
+    - rank: 2
+      name: cash_flow_generation
+      description: Dividends, interest, and prudent optional strategies without sacrificing total return.
+    - rank: 3
+      name: alpha_generation
+      description: Valuation mismatches and fundamental research; V1 observation and simulation only.
+    - rank: 4
+      name: optional_options_strategies
+      description: Cash-Secured Put / Covered Call risk-budgeted only; V1 recommend-only.
+
+# All IPS parameters remain editable at any time via YAML or `invest-agent update-constitution`.
+parameters:
+  dca_amount_usd:
+    value: 1300
+    status: CONFIRMED
+    blocking: false
+    unit: USD
+    description: Scheduled recurring DCA contribution amount per cycle.
+  dca_frequency:
+    value: monthly
+    status: CONFIRMED
+    blocking: false
+    unit: enum(weekly,biweekly,monthly)
+    description: Recurring DCA cadence.
+  emergency_cash_min_usd:
+    value: 0
+    status: CONFIRMED
+    blocking: true
+    unit: USD
+    description: Minimum emergency cash reserve excluded from investable capital.
+  tax_reserve_min_usd:
+    value: 0
+    status: CONFIRMED
+    blocking: true
+    unit: USD
+    description: Minimum tax reserve cash excluded from investable capital.
+  investable_cash_min_pct:
+    value: 5
+    status: CONFIRMED
+    blocking: true
+    unit: percent
+    description: Minimum liquidity cash floor as a percentage of net liquidation value.
+  account_tax_types:
+    value:
+      fidelity_taxable: taxable
+      fidelity_roth_ira: roth_ira
+      robinhood_taxable: taxable
+    status: CONFIRMED
+    blocking: false
+    unit: map(account_key->tax_type)
+    description: Tax classification per Fidelity/Robinhood account (taxable, traditional_ira, roth_ira).
+  max_single_stock_pct:
+    value: 15
+    status: CONFIRMED
+    blocking: true
+    unit: percent
+    description: Maximum single-equity weight threshold before P1 IPS warning/veto (broad ETFs/mutual funds exempt).
+  max_sector_pct:
+    value: 50
+    status: CONFIRMED
+    blocking: true
+    unit: percent
+    description: Maximum sector concentration threshold before P1 IPS warning/veto.
+  drawdown_review_threshold_pct:
+    value: 10
+    status: CONFIRMED
+    blocking: false
+    unit: percent
+    description: Portfolio drawdown threshold triggering mandatory IPS/thesis review.
+
+hard_prohibitions:
+  no_auto_trading: true
+  no_broker_password_storage: true
+  no_unauthorized_scraping: true
+  block_recommendations_on_dq_failure: true
+
+revision_history:
+  - version: "1.0"
+    updated_at: "2026-11-27T23:15:00-08:00"
+    summary: >
+      Confirmed initial IPS parameters ($1,300/month DCA, 0/0/5% cash reserves,
+      Fidelity Taxable+Roth IRA and Robinhood Taxable, active_brokers=[robinhood] ~110K,
+      15% single-stock cap, 50% sector cap, 10% drawdown review threshold).

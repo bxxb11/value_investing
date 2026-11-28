@@ -1,0 +1,42 @@
+name: Daily Portfolio Briefing
+
+on:
+  schedule:
+    # 06:00 PT (14:00 UTC in winter / 13:00 UTC in DST) Mon-Fri
+    - cron: "0 14 * * 1-5"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Run without sending email"
+        required: false
+        default: "true"
+        type: string
+
+jobs:
+  daily-briefing:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+
+      - name: Sync dependencies
+        run: uv sync
+
+      - name: Run daily briefing
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+          BRIEFING_EMAIL_TO: ${{ secrets.BRIEFING_EMAIL_TO }}
+          SMTP_HOST: ${{ secrets.SMTP_HOST }}
+          SMTP_PORT: ${{ secrets.SMTP_PORT }}
+          SMTP_USERNAME: ${{ secrets.SMTP_USERNAME }}
+          SMTP_PASSWORD: ${{ secrets.SMTP_PASSWORD }}
+        run: |
+          if [ "${{ github.event.inputs.dry_run }}" = "false" ] && [ -n "$BRIEFING_EMAIL_TO" ]; then
+            uv run python -m investment_agent daily-briefing
+          else
+            uv run python -m investment_agent daily-briefing --dry-run
+          fi

@@ -1,0 +1,47 @@
+sectors:
+  VOO: Broad Index / ETF
+  BRK.B: Financials
+  MSFT: Technology
+
+theses:
+  VOO:
+    status: healthy
+    thesis_summary: Core S&P 500 compounding engine.
+    moat_width: wide
+    kill_criteria: []
+  BRK.B:
+    status: healthy
+    thesis_summary: Diversified cash-generative compounder with fortress balance sheet.
+    moat_width: wide
+    earnings_quality_grade: A
+    capital_allocation_grade: A
+    kill_criteria:
+      - Permanent capital impairment or disciplined capital allocation breakdown
+  MSFT:
+    status: healthy
+    thesis_summary: Enterprise cloud & productivity platform with high switching costs.
+    moat_width: wide
+    earnings_quality_grade: A
+    capital_allocation_grade: A
+    kill_criteria:
+      - Azure growth deceleration below 12% paired with margin compression
+
+valuations:
+  VOO:
+    bear_value: 460
+    base_value: 540
+    bull_value: 600
+    assumptions_stale: false
+    source_ref: core-index-anchor
+  BRK.B:
+    bear_value: 400
+    base_value: 485
+    bull_value: 540
+    assumptions_stale: false
+    source_ref: skill/SKILL.md
+  MSFT:
+    bear_value: 360
+    base_value: 440
+    bull_value: 500
+    assumptions_stale: false
+    source_ref: skill/SKILL.md

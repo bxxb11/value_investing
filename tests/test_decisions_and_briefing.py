@@ -1,0 +1,143 @@
+"""Tests for Pre-Trade Challenge, three-state decision journal, and daily briefing."""
+
+from datetime import UTC, date, datetime
+from decimal import Decimal
+from pathlib import Path
+from unittest.mock import MagicMock, patch
+
+import pytest
+
+from investment_agent.briefing.email_sender import EmailConfig, send_briefing_email
+from investment_agent.briefing.generator import generate_daily_briefing
+from investment_agent.config.constitution import load_constitution
+from investment_agent.decisions.challenge import generate_pre_trade_challenge
+from investment_agent.decisions.journal import (
+    DecisionLog,
+    DecisionState,
+    JsonlDecisionJournal,
+)
+from investment_agent.models.domain import Account, AssetType, Broker, CashBalance, Position
+from investment_agent.pdi.engine import evaluate_portfolio_decisions
+from investment_agent.pdi.models import ValuationAnchor
+from investment_agent.portfolio.snapshot import build_portfolio_snapshot
+
+
+def _healthy_snapshot(voo_price: Decimal = Decimal("530")):
+    as_of = datetime(2026, 11, 27, 16, 0, tzinfo=UTC)
+    acct = Account(account_id="robinhood_RH-1", broker=Broker.ROBINHOOD)
+    pos = [
+        Position(
+            account_id="robinhood_RH-1",
+            broker=Broker.ROBINHOOD,
+            symbol="VOO",
+            asset_type=AssetType.ETF,
+            quantity=Decimal("100"),
+            average_cost=Decimal("470"),
+            market_price=voo_price,
+            market_value=Decimal("100") * voo_price,
+            as_of=as_of,
+            source="test",
+        )
+    ]
+    cash = [
+        CashBalance(
+            account_id="robinhood_RH-1",
+            broker=Broker.ROBINHOOD,
+            amount=Decimal("10000"),
+            as_of=as_of,
+            source="test",
+        )
+    ]
+    return build_portfolio_snapshot(accounts=[acct], positions=pos, cash_balances=cash, as_of=as_of)
+
+
+def test_pre_trade_challenge_and_three_state_journal(tmp_path: Path) -> None:
+    constitution = load_constitution(Path("config/investment_constitution.yaml"))
+    snap = _healthy_snapshot()
+    challenge = generate_pre_trade_challenge(
+        symbol="VOO",
+        proposed_action="Buy $1,300 monthly DCA",
+        snapshot=snap,
+        constitution=constitution,
+        valuation=ValuationAnchor(
+            symbol="VOO",
+            bear_value=Decimal("460"),
+            base_value=Decimal("540"),
+            bull_value=Decimal("600"),
+        ),
+    )
+    assert len(challenge.questions) == 5
+    assert "RECOMMEND_ONLY" in challenge.ips_alignment_notes[0]
+
+    with pytest.raises(ValueError, match="executed_price"):
+        DecisionLog(symbol="VOO", decision_state=DecisionState.EXECUTED_AND_RECORDED)
+
+    with pytest.raises(ValueError, match="reminder_condition"):
+        DecisionLog(symbol="VOO", decision_state=DecisionState.DEFERRED_WITH_REMINDER)
+
+    with pytest.raises(ValueError, match="rejection_reason"):
+        DecisionLog(symbol="VOO", decision_state=DecisionState.REJECTED_WITH_REASON)
+
+    journal = JsonlDecisionJournal(tmp_path / "decisions.jsonl")
+    journal.append(
+        DecisionLog(
+            symbol="VOO",
+            decision_state=DecisionState.EXECUTED_AND_RECORDED,
+            executed_price=Decimal("530.00"),
+            executed_quantity=Decimal("2.45"),
+        )
+    )
+    assert len(journal.list_all()) == 1
+
+
+def test_no_action_briefing_vs_decision_card_and_email_send() -> None:
+    constitution = load_constitution(Path("config/investment_constitution.yaml"))
+    snap = _healthy_snapshot(voo_price=Decimal("530"))
+    # Price 530 between Bear 460 and Base 540 -> Accumulate, no IPS breach -> No Action Required
+    pdi_no_action = evaluate_portfolio_decisions(
+        snap,
+        constitution,
+        valuations={
+            "VOO": ValuationAnchor(
+                symbol="VOO",
+                bear_value=Decimal("460"),
+                base_value=Decimal("540"),
+                bull_value=Decimal("600"),
+            )
+        },
+    )
+    doc_ok = generate_daily_briefing(snap, pdi_no_action, constitution)
+    assert doc_ok.is_no_action is True
+    assert "No Action Required" in doc_ok.text_body
+    assert "$1300/monthly" in doc_ok.text_body
+
+    # Price 450 <= Bear 460 -> Strong Buy Decision Card
+    snap_buy = _healthy_snapshot(voo_price=Decimal("450"))
+    pdi_buy = evaluate_portfolio_decisions(
+        snap_buy,
+        constitution,
+        valuations={
+            "VOO": ValuationAnchor(
+                symbol="VOO",
+                bear_value=Decimal("460"),
+                base_value=Decimal("540"),
+                bull_value=Decimal("600"),
+                as_of=date(2026, 11, 27),
+            )
+        },
+    )
+    doc_card = generate_daily_briefing(snap_buy, pdi_buy, constitution)
+    assert doc_card.is_no_action is False
+    assert "Strong Buy" in doc_card.text_body
+
+    cfg = EmailConfig(
+        to_address="investor@example.com",
+        username="bot@example.com",
+        password="app-password",
+    )
+    assert send_briefing_email(doc_card, cfg, dry_run=True) is False
+
+    mock_smtp = MagicMock()
+    with patch("smtplib.SMTP", return_value=mock_smtp):
+        assert send_briefing_email(doc_card, cfg, dry_run=False) is True
+        mock_smtp.__enter__.return_value.send_message.assert_called_once()
