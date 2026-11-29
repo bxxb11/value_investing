@@ -21,6 +21,7 @@ from investment_agent.config.constitution import (
     load_constitution,
     save_constitution,
 )
+from investment_agent.data_sources.diagnostics_provider import build_default_offline_provider
 from investment_agent.data_sources.market_data import (
     MarketDataProvider,
     YFinanceMarketDataProvider,
@@ -31,6 +32,7 @@ from investment_agent.decisions.journal import (
     DecisionState,
     JsonlDecisionJournal,
 )
+from investment_agent.diagnostics import format_diagnostics_markdown, run_diagnostics
 from investment_agent.ingestion.deduplicator import deduplicate_transactions
 from investment_agent.ingestion.fidelity import (
     parse_fidelity_positions_csv,
@@ -781,7 +783,44 @@ def build_parser() -> argparse.ArgumentParser:
         default=Path("data/imports/decision_logs.jsonl"),
     )
 
+    diag_p = subparsers.add_parser(
+        "diagnose",
+        help="Run PRD v1.3 §9 valuation multiples & multi-timeframe regime diagnostics.",
+    )
+    diag_p.add_argument(
+        "--symbols",
+        nargs="+",
+        default=None,
+        help="Tickers to diagnose (defaults to VOO QQQM SCHD).",
+    )
+    diag_p.add_argument(
+        "--format",
+        choices=["markdown", "json"],
+        default="markdown",
+        dest="output_format",
+    )
+    diag_p.add_argument(
+        "--offline",
+        action="store_true",
+        help="Use deterministic offline sample data instead of live market APIs.",
+    )
+
     return parser
+
+
+def _cmd_diagnose(
+    *,
+    symbols: list[str] | None,
+    output_format: str,
+    offline: bool,
+) -> int:
+    provider = build_default_offline_provider() if offline else None
+    report = run_diagnostics(symbols=symbols, provider=provider)
+    if output_format == "json":
+        print(report.model_dump_json(indent=2))
+    else:
+        print(format_diagnostics_markdown(report))
+    return 0
 
 
 def _load_dotenv_if_present(dotenv_path: Path = Path(".env")) -> None:
@@ -889,6 +928,12 @@ def main(argv: list[str] | None = None) -> int:
             reminder=args.reminder,
             reason=args.reason,
             journal_path=args.journal,
+        )
+    if args.command == "diagnose":
+        return _cmd_diagnose(
+            symbols=args.symbols,
+            output_format=args.output_format,
+            offline=args.offline,
         )
     return 1
 

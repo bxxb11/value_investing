@@ -8,6 +8,8 @@ from html import escape
 from pydantic import BaseModel
 
 from investment_agent.config.constitution import InvestmentConstitution
+from investment_agent.diagnostics.formatter import format_diagnostics_markdown
+from investment_agent.diagnostics.models import DiagnosticsReport
 from investment_agent.models.domain import PortfolioSnapshot
 from investment_agent.pdi.models import PDIAction, PDIRunResult
 
@@ -26,6 +28,8 @@ def generate_daily_briefing(
     snapshot: PortfolioSnapshot,
     pdi_result: PDIRunResult,
     constitution: InvestmentConstitution,
+    *,
+    diagnostics: DiagnosticsReport | None = None,
 ) -> BriefingDocument:
     """Render a low-friction daily briefing following PRD §3.2 & §7.1."""
     date_label = snapshot.as_of.date().isoformat()
@@ -73,12 +77,21 @@ def generate_daily_briefing(
         dca_amt = constitution.get_parameter_decimal("dca_amount_usd")
         dca_freq = constitution.parameters["dca_frequency"].value
         subject = f"[No Action Required] Portfolio Healthy — {date_label}"
+        diag_block = f"\n\n{format_diagnostics_markdown(diagnostics)}" if diagnostics else ""
         text_body = (
             f"No Action Required — 组合健康，维持既定 DCA 计划 (${dca_amt}/{dca_freq}).\n"
             f"Net Liquidation Value: ${snapshot.net_liquidation_value} | "
             f"Cash: ${snapshot.total_cash}\n"
             f"Active Brokers: {active_brokers} | Basis Dates: {basis_str} | "
             f"Data Quality: {snapshot.dq_report.status.value}"
+            f"{diag_block}"
+        )
+        diag_html = (
+            "<h3>Watchlist &amp; Holdings Diagnostics</h3><ul>"
+            + "".join(f"<li>{escape(d.summary)}</li>" for d in diagnostics.diagnostics)
+            + "</ul>"
+            if diagnostics
+            else ""
         )
         html_body = (
             f"<p><strong>No Action Required</strong> — 组合健康，维持既定 DCA 计划 "
@@ -86,6 +99,7 @@ def generate_daily_briefing(
             f"<p>NLV: <strong>${escape(str(snapshot.net_liquidation_value))}</strong> | "
             f"Cash: ${escape(str(snapshot.total_cash))} | "
             f"Basis: {escape(basis_str)}</p>"
+            f"{diag_html}"
         )
         return BriefingDocument(
             as_of=snapshot.as_of,
@@ -143,13 +157,24 @@ def generate_daily_briefing(
             + "</li>"
         )
 
+    if diagnostics:
+        lines.append(format_diagnostics_markdown(diagnostics))
+
     text_body = "\n".join(lines).strip()
+    diag_html = (
+        "<h3>Watchlist &amp; Holdings Diagnostics</h3><ul>"
+        + "".join(f"<li>{escape(d.summary)}</li>" for d in diagnostics.diagnostics)
+        + "</ul>"
+        if diagnostics
+        else ""
+    )
     html_body = (
         f"<h2>Portfolio Briefing ({escape(date_label)})</h2>"
         f"<p><strong>NLV:</strong> ${escape(str(snapshot.net_liquidation_value))} | "
         f"<strong>Cash:</strong> ${escape(str(snapshot.total_cash))} | "
         f"<strong>Basis:</strong> {escape(basis_str)}</p>"
         f"<ul>{''.join(html_cards)}</ul>"
+        f"{diag_html}"
     )
     return BriefingDocument(
         as_of=snapshot.as_of,

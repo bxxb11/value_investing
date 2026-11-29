@@ -6,6 +6,12 @@ from decimal import Decimal
 
 from investment_agent.analytics.metrics import evaluate_ips_constraints
 from investment_agent.config.constitution import InvestmentConstitution
+from investment_agent.diagnostics.models import (
+    DiagnosticsReport,
+    TechnicalRegime,
+    TickerDiagnostic,
+    ValuationRegime,
+)
 from investment_agent.models.domain import AssetType, PortfolioSnapshot
 from investment_agent.pdi.models import (
     ConfidenceLevel,
@@ -29,6 +35,7 @@ def evaluate_portfolio_decisions(
     sector_by_symbol: dict[str, str] | None = None,
     sentiments: dict[str, SentimentSignal] | None = None,
     peak_nlv: Decimal | None = None,
+    diagnostics: DiagnosticsReport | None = None,
 ) -> PDIRunResult:
     """Evaluate holdings using strict P0 -> P1 -> P2 -> P3 -> P4 deterministic priority."""
     # P0: Data Quality Gate — blocks ALL formal recommendations when critical anomalies exist
@@ -51,6 +58,9 @@ def evaluate_portfolio_decisions(
     val_map = {k.upper(): v for k, v in (valuations or {}).items()}
     sent_map = {k.upper(): v for k, v in (sentiments or {}).items()}
     sectors_map = {k.upper(): v for k, v in (sector_by_symbol or {}).items()}
+    diag_map: dict[str, TickerDiagnostic] = (
+        {d.symbol.upper(): d for d in diagnostics.diagnostics} if diagnostics else {}
+    )
 
     recommendations: list[PDIRecommendation] = []
     for agg in snapshot.aggregated_positions:
@@ -58,7 +68,21 @@ def evaluate_portfolio_decisions(
         current_price = agg.market_price or Decimal("0")
         thesis = theses_map.get(sym, ThesisRecord(symbol=sym, status=FundamentalsStatus.HEALTHY))
         valuation = val_map.get(sym)
+        diag = diag_map.get(sym)
         sentiment = sent_map.get(sym, SentimentSignal.UNAVAILABLE)
+        if sentiment == SentimentSignal.UNAVAILABLE and diag is not None:
+            if diag.technicals.technical_regime in {
+                TechnicalRegime.OVERSOLD,
+                TechnicalRegime.WEAK,
+            }:
+                sentiment = SentimentSignal.BEARISH
+            elif diag.technicals.technical_regime in {
+                TechnicalRegime.OVERBOUGHT,
+                TechnicalRegime.STRONG,
+            }:
+                sentiment = SentimentSignal.BULLISH
+            else:
+                sentiment = SentimentSignal.NEUTRAL
         sector = sectors_map.get(sym)
 
         evidence: list[str] = []
@@ -67,7 +91,30 @@ def evaluate_portfolio_decisions(
         conflict_note = ""
 
         # Compute P3 base valuation signal first so we know whether P1/P2 overrode it
-        if valuation is None:
+        if valuation is None and diag is not None and (
+            diag.valuation.valuation_regime != ValuationRegime.UNKNOWN
+        ):
+            v = diag.valuation
+            if v.valuation_regime == ValuationRegime.UNDERVALUED:
+                p5 = v.pe_5y.percentile if v.pe_5y else None
+                p3_action = (
+                    PDIAction.STRONG_BUY
+                    if (p5 is not None and p5 <= 10.0)
+                    else PDIAction.ACCUMULATE
+                )
+            elif v.valuation_regime == ValuationRegime.OVERVALUED:
+                p3_action = PDIAction.TRIM
+            else:
+                p3_action = (
+                    PDIAction.ACCUMULATE if agg.asset_type == AssetType.ETF else PDIAction.HOLD
+                )
+            confidence = ConfidenceLevel(diag.confidence.value)
+            evidence.append(
+                f"Dynamic P3 Valuation ({v.valuation_regime.value}): "
+                f"TTM P/E={v.trailing_pe}, Fwd P/E={v.forward_pe}, ERP={v.erp_pct}%."
+            )
+            re_eval = "Re-evaluate on next daily diagnostics refresh or 5Y/10Y P/E regime shift."
+        elif valuation is None:
             p3_action = PDIAction.HOLD
             confidence = ConfidenceLevel.LOW
             evidence.append("Valuation anchor not yet configured; defaulting to Hold.")
