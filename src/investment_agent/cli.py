@@ -525,17 +525,31 @@ def _cmd_daily_briefing(
         if active_repo is not None and fetched_prices:
             active_repo.save_market_prices(fetched_prices)
 
+    portfolio_syms = [agg.symbol for agg in snapshot.aggregated_positions]
+    diag_provider = None if use_live_prices else build_default_offline_provider()
+    diagnostics = run_diagnostics(
+        portfolio_symbols=portfolio_syms,
+        provider=diag_provider,
+        as_of=snapshot.as_of,
+    )
+
     pdi_result = evaluate_portfolio_decisions(
         snapshot,
         constitution,
         theses=theses,
         valuations=valuations,
         sector_by_symbol=sectors,
+        diagnostics=diagnostics,
     )
     if active_repo is not None and snapshot_id is not None and pdi_result.recommendations:
         active_repo.save_recommendations(snapshot_id, pdi_result.recommendations)
 
-    briefing = generate_daily_briefing(snapshot, pdi_result, constitution)
+    briefing = generate_daily_briefing(
+        snapshot,
+        pdi_result,
+        constitution,
+        diagnostics=diagnostics,
+    )
 
     email_sent = send_briefing_email(briefing, EmailConfig.from_env(), dry_run=dry_run)
     print(
