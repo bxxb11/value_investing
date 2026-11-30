@@ -78,6 +78,84 @@ class HardProhibitions(BaseModel):
     block_recommendations_on_dq_failure: bool = True
 
 
+class SleeveRole(StrEnum):
+    """Strategic role of an allocation sleeve in Step A."""
+
+    CORE_ETF = "core_etf"
+    SHIELD = "shield"
+    SATELLITE = "satellite"
+
+
+class SleeveTarget(BaseModel):
+    """Target weight and routing metadata for a single ETF or strategic bucket."""
+
+    target_pct: Decimal = Field(ge=Decimal("0"), le=Decimal("100"))
+    role: SleeveRole = SleeveRole.CORE_ETF
+    proxy_symbols: list[str] = Field(default_factory=list)
+    dca_eligible: bool = True
+    description: str = ""
+
+
+class AllocationPreset(BaseModel):
+    """Named strategic asset allocation preset."""
+
+    description: str = ""
+    sleeves: dict[str, SleeveTarget] = Field(min_length=1)
+
+
+class AllocationStrategyConfig(BaseModel):
+    """Flexible Step A allocation strategy with presets, custom overrides, and guardrails."""
+
+    active_preset: str = "aggressive_compounder_80_5_15"
+    presets: dict[str, AllocationPreset] = Field(min_length=1)
+    custom_overrides: dict[str, Decimal] = Field(default_factory=dict)
+    prohibited_symbols: list[str] = Field(default_factory=list)
+    min_dca_ticket_usd: Decimal = Field(default=Decimal("150"), ge=Decimal("0"))
+    rebalance_abs_band_pct: Decimal = Field(default=Decimal("5"), gt=Decimal("0"))
+    rebalance_rel_band_pct: Decimal = Field(default=Decimal("25"), gt=Decimal("0"))
+
+    def resolved_sleeves(self) -> dict[str, SleeveTarget]:
+        """Return active preset sleeves with custom_overrides applied."""
+        if self.active_preset not in self.presets:
+            raise ValueError(
+                f"Unknown active_preset '{self.active_preset}'. "
+                f"Available: {sorted(self.presets.keys())}"
+            )
+        base = self.presets[self.active_preset].sleeves
+        resolved: dict[str, SleeveTarget] = {}
+        for sym, sleeve in base.items():
+            key = sym.upper()
+            resolved[key] = sleeve.model_copy(
+                update={"proxy_symbols": [p.upper() for p in sleeve.proxy_symbols]}
+            )
+        for raw_sym, override_pct in self.custom_overrides.items():
+            sym = raw_sym.upper()
+            if override_pct < Decimal("0") or override_pct > Decimal("100"):
+                raise ValueError(
+                    f"Override weight for {sym} must be in [0, 100], got {override_pct}"
+                )
+            if sym in resolved:
+                resolved[sym] = resolved[sym].model_copy(update={"target_pct": override_pct})
+            else:
+                role = SleeveRole.SATELLITE if sym == "SATELLITE" else SleeveRole.CORE_ETF
+                resolved[sym] = SleeveTarget(
+                    target_pct=override_pct,
+                    role=role,
+                    dca_eligible=(role != SleeveRole.SATELLITE),
+                )
+        total = sum((s.target_pct for s in resolved.values()), Decimal("0"))
+        if abs(total - Decimal("100")) > Decimal("0.01"):
+            raise ValueError(
+                f"Resolved allocation weights for preset '{self.active_preset}' "
+                f"must sum to 100%, got {total}%."
+            )
+        return resolved
+
+    def prohibited_set(self) -> set[str]:
+        """Return uppercase set of zero-allocation prohibited symbols."""
+        return {s.strip().upper() for s in self.prohibited_symbols if s.strip()}
+
+
 class InvestmentConstitution(BaseModel):
     """Validated Investment Constitution (IPS) configuration."""
 
@@ -89,6 +167,7 @@ class InvestmentConstitution(BaseModel):
         validation_alias=AliasChoices("parameters", "pending_parameters")
     )
     hard_prohibitions: HardProhibitions
+    allocation_strategy: AllocationStrategyConfig | None = None
     revision_history: list[dict[str, Any]] = Field(default_factory=list)
 
     @property
@@ -110,6 +189,19 @@ class InvestmentConstitution(BaseModel):
             raise ValueError("hard_prohibitions.no_unauthorized_scraping must be True.")
         if not self.hard_prohibitions.block_recommendations_on_dq_failure:
             raise ValueError("hard_prohibitions.block_recommendations_on_dq_failure must be True.")
+        if self.allocation_strategy is not None:
+            sleeves = self.allocation_strategy.resolved_sleeves()
+            cash_min = self.get_parameter_decimal("investable_cash_min_pct")
+            if cash_min is not None:
+                shield_total = sum(
+                    (s.target_pct for s in sleeves.values() if s.role == SleeveRole.SHIELD),
+                    Decimal("0"),
+                )
+                if shield_total < cash_min:
+                    raise ValueError(
+                        f"Allocation shield sleeves sum ({shield_total}%) is below "
+                        f"IPS investable_cash_min_pct ({cash_min}%)."
+                    )
         return self
 
     def is_rule_enforced(self, name: str) -> bool:

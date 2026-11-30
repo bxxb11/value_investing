@@ -16,7 +16,7 @@ from investment_agent.config.constitution import (
 
 def test_load_repo_constitution_v1_confirmed_values() -> None:
     constitution = load_constitution(Path("config/investment_constitution.yaml"))
-    assert constitution.version == "1.0"
+    assert constitution.version == "1.1"
     assert constitution.execution_mode == "RECOMMEND_ONLY"
     assert constitution.confirmed_baseline.brokers == ["fidelity", "robinhood"]
     assert constitution.confirmed_baseline.active_brokers == ["robinhood"]

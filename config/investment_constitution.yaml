@@ -1,5 +1,5 @@
-version: "1.0"
-updated_at: "2026-11-27T23:15:00-08:00"
+version: "1.1"
+updated_at: "2026-11-29T23:25:00-08:00"
 execution_mode: "RECOMMEND_ONLY"
 
 confirmed_baseline:
@@ -100,6 +100,114 @@ hard_prohibitions:
   no_unauthorized_scraping: true
   block_recommendations_on_dq_failure: true
 
+allocation_strategy:
+  active_preset: "aggressive_compounder_80_5_15"
+  min_dca_ticket_usd: 150
+  rebalance_abs_band_pct: 5
+  rebalance_rel_band_pct: 25
+  prohibited_symbols:
+    - TQQQ
+    - SQQQ
+    - SOXS
+    - OKLL
+    - NASA
+    - SPCX
+    - BOTZ
+    - KOID
+    - HUMN
+    - ROBO
+    - NLR
+    - HACK
+    - BOT
+  # Override any sleeve target weight without editing the preset (must still sum to 100%).
+  # Example: { VOO: 40, QQQM: 15 }
+  custom_overrides: {}
+  presets:
+    aggressive_compounder_80_5_15:
+      description: "80% Core ETF / 5% SGOV-Cash Shield / 15% High-Conviction Satellite Equities"
+      sleeves:
+        VOO:
+          target_pct: 35
+          role: core_etf
+          dca_eligible: true
+          description: "US Large-Cap S&P 500 Core Compounder (0.03% ER)"
+        QQQM:
+          target_pct: 20
+          role: core_etf
+          dca_eligible: true
+          description: "Nasdaq-100 Growth Tilt (0.15% ER)"
+        SCHD:
+          target_pct: 15
+          role: core_etf
+          proxy_symbols: ["CGDV"]
+          dca_eligible: true
+          description: "Quality Dividend Value Core (0.06% ER; existing CGDV counts toward quota)"
+        VXUS:
+          target_pct: 10
+          role: core_etf
+          dca_eligible: true
+          description: "International ex-US Diversification (0.05% ER)"
+        SGOV:
+          target_pct: 5
+          role: shield
+          proxy_symbols: ["CASH", "SPAXX"]
+          dca_eligible: false
+          description: "0-3M Treasury Liquidity Floor (5% IPS minimum)"
+        SATELLITE:
+          target_pct: 15
+          role: satellite
+          dca_eligible: false
+          description: "High-conviction individual equities (never auto-routed monthly DCA)"
+    balanced_75_15_10:
+      description: "PRD v1.4 Reference 75% Core ETF / 15% Treasury-Cash Shield / 10% Satellite"
+      sleeves:
+        VOO:
+          target_pct: 35
+          role: core_etf
+          dca_eligible: true
+        SCHD:
+          target_pct: 15
+          role: core_etf
+          proxy_symbols: ["CGDV"]
+          dca_eligible: true
+        VXUS:
+          target_pct: 15
+          role: core_etf
+          dca_eligible: true
+        QQQM:
+          target_pct: 10
+          role: core_etf
+          dca_eligible: true
+        VGIT:
+          target_pct: 8
+          role: shield
+          dca_eligible: true
+        SGOV:
+          target_pct: 7
+          role: shield
+          proxy_symbols: ["CASH", "SPAXX"]
+          dca_eligible: false
+        SATELLITE:
+          target_pct: 10
+          role: satellite
+          dca_eligible: false
+    three_fund_80_20:
+      description: "Classic Boglehead 3-Fund (60% VOO / 20% VXUS / 20% BND)"
+      sleeves:
+        VOO:
+          target_pct: 60
+          role: core_etf
+          dca_eligible: true
+        VXUS:
+          target_pct: 20
+          role: core_etf
+          dca_eligible: true
+        BND:
+          target_pct: 20
+          role: shield
+          proxy_symbols: ["CASH", "SGOV"]
+          dca_eligible: true
+
 revision_history:
   - version: "1.0"
     updated_at: "2026-11-27T23:15:00-08:00"
@@ -107,3 +215,9 @@ revision_history:
       Confirmed initial IPS parameters ($1,300/month DCA, 0/0/5% cash reserves,
       Fidelity Taxable+Roth IRA and Robinhood Taxable, active_brokers=[robinhood] ~110K,
       15% single-stock cap, 50% sector cap, 10% drawdown review threshold).
+  - version: "1.1"
+    updated_at: "2026-11-29T23:25:00-08:00"
+    summary: >
+      Added flexible Step A allocation_strategy with presets and custom_overrides;
+      activated aggressive_compounder_80_5_15 (35% VOO / 20% QQQM / 15% SCHD-CGDV /
+      10% VXUS / 5% SGOV-Cash / 15% Satellite) and prohibited leveraged/thematic list.

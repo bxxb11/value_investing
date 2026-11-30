@@ -99,6 +99,7 @@ class ValuationMetrics(BaseModel):
     ev_to_ebitda: float | None = None
     price_to_fcf: float | None = None
     etf_coverage_pct: float | None = None
+    true_fund_coverage_pct: float | None = None
     methodology: str = ""
     valuation_regime: ValuationRegime = ValuationRegime.UNKNOWN
 

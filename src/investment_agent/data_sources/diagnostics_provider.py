@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from dataclasses import dataclass, field
 from datetime import date
 from decimal import Decimal
@@ -40,10 +41,17 @@ class RawDiagnosticsInput:
     ev_to_ebitda: float | None = None
     price_to_fcf: float | None = None
     etf_coverage_pct: float | None = None
+    true_fund_coverage_pct: float | None = None
     methodology: str = ""
     iv_rank: float | None = None
     data_sources: list[str] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
+
+
+def normalize_yfinance_symbol(symbol: str) -> str:
+    """Convert US share-class dots (.A/.B, e.g. BRK.B -> BRK-B) while preserving intl suffixes."""
+    sym = symbol.strip().upper()
+    return re.sub(r"\.([AB])$", r"-\1", sym)
 
 
 class DiagnosticsDataProvider(Protocol):
@@ -278,7 +286,7 @@ class HybridDiagnosticsDataProvider:
 
         constituents: list[tuple[str, float, float | None, float | None]] = []
         for sym_idx, row in holdings.head(15).iterrows():
-            holding_sym = str(sym_idx).strip().upper().replace(".", "-")
+            holding_sym = normalize_yfinance_symbol(str(sym_idx))
             w_raw = row.get("Holding Percent") or row.get("holdingPercent") or 0.0
             try:
                 w = float(w_raw)
@@ -301,6 +309,48 @@ class HybridDiagnosticsDataProvider:
             except Exception:
                 constituents.append((holding_sym, w, None, None))
         return constituents
+
+    def _compute_5y_dividend_yield_percentile(
+        self,
+        ticker_obj: object,
+        current_div_pct: float | None,
+    ) -> float | None:
+        """Compute rolling 12M dividend yield 5Y percentile from yfinance history."""
+        if current_div_pct is None or current_div_pct <= 0:
+            return None
+        try:
+            divs = getattr(ticker_obj, "dividends", None)
+            hist_5y = ticker_obj.history(period="5y", interval="1d")  # type: ignore[attr-defined]
+            if divs is None or divs.empty or hist_5y is None or hist_5y.empty:
+                return None
+            closes = hist_5y["Close"].dropna()
+            if closes.empty:
+                return None
+            # Align dividend series index timezone with closes if needed
+            divs_s = divs.sort_index()
+            if getattr(divs_s.index, "tz", None) is not None:
+                divs_s = divs_s.tz_localize(None)
+            closes_s = closes.sort_index()
+            if getattr(closes_s.index, "tz", None) is not None:
+                closes_s = closes_s.tz_localize(None)
+            from datetime import timedelta
+
+            monthly_closes = closes_s.resample("ME").last().dropna()
+            yields_5y: list[float] = []
+            for dt, px in monthly_closes.items():
+                if px <= 0:
+                    continue
+                window_start = dt - timedelta(days=365)
+                mask = (divs_s.index > window_start) & (divs_s.index <= dt)
+                ttm_div = float(divs_s.loc[mask].sum())
+                if ttm_div > 0:
+                    yields_5y.append((ttm_div / float(px)) * 100.0)
+            if len(yields_5y) < 12:
+                return None
+            below_or_eq = sum(1 for y in yields_5y if y <= current_div_pct)
+            return round((below_or_eq / len(yields_5y)) * 100.0, 1)
+        except Exception:
+            return None
 
     def _synthesize_etf_5y_historical_pe(
         self,
@@ -339,7 +389,7 @@ class HybridDiagnosticsDataProvider:
         from investment_agent.diagnostics.indicators import compute_etf_dual_pe_with_outliers
 
         sym = symbol.strip().upper()
-        yf_sym = sym.replace(".", "-")
+        yf_sym = normalize_yfinance_symbol(sym)
         sources: list[str] = ["yfinance"]
         warnings: list[str] = []
 
@@ -401,6 +451,7 @@ class HybridDiagnosticsDataProvider:
         rec_reason = ""
         excluded_outliers: list[OutlierCompany] = []
         etf_cov: float | None = None
+        true_fund_cov: float | None = None
         methodology = "Direct yfinance multiples"
         constituents: list[tuple[str, float, float | None, float | None]] = []
 
@@ -413,6 +464,7 @@ class HybridDiagnosticsDataProvider:
                 clean_t_pe = dual["clean_trailing_pe"]  # type: ignore[assignment]
                 clean_f_pe = dual["clean_forward_pe"]  # type: ignore[assignment]
                 etf_cov = dual["coverage_pct"]  # type: ignore[assignment]
+                true_fund_cov = dual["true_fund_coverage_pct"]  # type: ignore[assignment]
                 excluded_outliers = dual["outliers"]  # type: ignore[assignment]
                 rec_ver = str(dual["recommended_version"])
                 rec_reason = str(dual["recommendation_reason"])
@@ -425,12 +477,22 @@ class HybridDiagnosticsDataProvider:
                     f_pe = raw_f_pe if raw_f_pe is not None else f_pe
 
                 methodology = (
-                    f"Weighted Harmonic Mean (Top-15 holdings coverage {etf_cov}%); "
+                    f"Weighted Harmonic Mean (Top-N valid {etf_cov}% | "
+                    f"Fund AUM coverage {true_fund_cov}%); "
                     "5Y历史P/E采用当前前10大成分股权重回溯合成"
                 )
+                if true_fund_cov is not None and true_fund_cov < 30.0:
+                    warnings.append(
+                        f"ETF 成分股真实基金资产覆盖率仅 {true_fund_cov}% (<30%)，"
+                        "P/E 置信度降级为 Low。"
+                    )
             elif t_pe is not None:
                 methodology = "yfinance ETF trailingPE (Forward PE unavailable)"
                 warnings.append("ETF Forward P/E unavailable; ERP uses Trailing P/E fallback.")
+
+        div_5y_pct: float | None = None
+        if asset_class == "ETF" and div_pct is not None and div_pct > 0:
+            div_5y_pct = self._compute_5y_dividend_yield_percentile(ticker, div_pct)
 
         hist_pe_5y: list[float] = []
         hist_pe_10y: list[float] = []
@@ -504,9 +566,11 @@ class HybridDiagnosticsDataProvider:
             historical_pe_5y=hist_pe_5y,
             historical_pe_10y=hist_pe_10y,
             dividend_yield_pct=div_pct,
+            dividend_yield_5y_percentile=div_5y_pct,
             ev_to_ebitda=ev_ebitda_val,
             price_to_fcf=p_fcf,
             etf_coverage_pct=etf_cov,
+            true_fund_coverage_pct=true_fund_cov,
             methodology=methodology,
             iv_rank=iv_rank,
             data_sources=sources,

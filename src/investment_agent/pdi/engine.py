@@ -61,6 +61,11 @@ def evaluate_portfolio_decisions(
     diag_map: dict[str, TickerDiagnostic] = (
         {d.symbol.upper(): d for d in diagnostics.diagnostics} if diagnostics else {}
     )
+    prohibited_set: set[str] = (
+        constitution.allocation_strategy.prohibited_set()
+        if constitution.allocation_strategy is not None
+        else set()
+    )
 
     recommendations: list[PDIRecommendation] = []
     for agg in snapshot.aggregated_positions:
@@ -149,6 +154,18 @@ def evaluate_portfolio_decisions(
         action = p3_action
         priority = ResolutionPriority.P3
 
+        # P3 Core ETF protection (PRD v1.4 §6.1): never Trim a core ETF solely on P/E multiples
+        if (
+            agg.asset_type == AssetType.ETF
+            and sym not in prohibited_set
+            and p3_action == PDIAction.TRIM
+        ):
+            action = PDIAction.HOLD
+            conflict_note = (
+                f"Core ETF P3 protection: {sym} high valuation reduces monthly DCA multiplier "
+                "to 0.75x instead of triggering a taxable Trim."
+            )
+
         # P2: Fundamental thesis validity & stale financial assumptions (PRD §4.2 & §5.2)
         if thesis.status in {FundamentalsStatus.INVALIDATED, FundamentalsStatus.DETERIORATING}:
             if thesis.status == FundamentalsStatus.INVALIDATED:
@@ -177,12 +194,20 @@ def evaluate_portfolio_decisions(
             )
             risks.append("Valuation based on historical/stale assumptions.")
 
-        # P1: Hard IPS constraints (single-stock cap, sector cap, cash floor)
+        # P1: Hard IPS constraints (prohibited assets, single-stock cap, sector cap, cash floor)
         stock_breached = sym in ips_check.breached_single_stocks
         sector_breached = bool(sector and sector in ips_check.breached_sectors)
         cash_breached = ips_check.cash_floor_breached
 
-        if (stock_breached or sector_breached or cash_breached) and action in {
+        if sym in prohibited_set:
+            action = PDIAction.EXIT_REVIEW
+            priority = ResolutionPriority.P1
+            conflict_note = (
+                f"P1 Prohibited asset ({sym}): zero-allocation policy for leveraged/thematic "
+                "decay ETFs; evaluate tax-aware exit."
+            )
+            risks.append("Prohibited high-decay or thematic-hype ETF under IPS v1.1.")
+        elif (stock_breached or sector_breached or cash_breached) and action in {
             PDIAction.STRONG_BUY,
             PDIAction.ACCUMULATE,
         }:

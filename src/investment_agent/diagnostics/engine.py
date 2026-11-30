@@ -27,7 +27,7 @@ from investment_agent.diagnostics.models import (
     ValuationMetrics,
 )
 
-DEFAULT_WATCHLIST: tuple[str, ...] = ("VOO", "QQQM", "SCHD")
+DEFAULT_WATCHLIST: tuple[str, ...] = ("VOO", "QQQM", "SCHD", "VXUS", "SGOV")
 
 
 def _resolve_watchlist(
@@ -70,8 +70,11 @@ def _assess_confidence(
     has_forward_pe: bool,
     has_hist_pe: bool,
     etf_coverage_pct: float | None,
+    true_fund_coverage_pct: float | None = None,
 ) -> ConfidenceLevel:
     if not has_prices:
+        return ConfidenceLevel.LOW
+    if true_fund_coverage_pct is not None and true_fund_coverage_pct < 30.0:
         return ConfidenceLevel.LOW
     if has_forward_pe and has_hist_pe:
         if etf_coverage_pct is not None and etf_coverage_pct < 50.0:
@@ -154,6 +157,7 @@ def run_diagnostics(
             ev_to_ebitda=raw.ev_to_ebitda,
             price_to_fcf=raw.price_to_fcf,
             etf_coverage_pct=raw.etf_coverage_pct,
+            true_fund_coverage_pct=raw.true_fund_coverage_pct,
             methodology=raw.methodology,
             valuation_regime=val_regime,
         )
@@ -190,6 +194,7 @@ def run_diagnostics(
             has_forward_pe=raw.forward_pe is not None,
             has_hist_pe=bool(raw.historical_pe_5y or raw.historical_pe_10y),
             etf_coverage_pct=raw.etf_coverage_pct,
+            true_fund_coverage_pct=raw.true_fund_coverage_pct,
         )
 
         summary = (

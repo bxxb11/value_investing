@@ -69,6 +69,11 @@ from investment_agent.portfolio.snapshot import (
 )
 from investment_agent.storage.repository import SupabaseConfig
 from investment_agent.storage.supabase_repo import SupabasePortfolioRepository
+from investment_agent.strategy import (
+    check_rebalance_5_25,
+    format_strategy_markdown,
+    route_monthly_dca,
+)
 
 
 def _parse_cli_value(raw: str) -> Any:
@@ -499,7 +504,12 @@ def _cmd_daily_briefing(
         )
         data_source = "csv"
 
-    sectors, theses, valuations = _load_pdi_inputs(valuations_path)
+    effective_valuations_path = valuations_path
+    if effective_valuations_path is None and data_source == "csv":
+        candidate_val = samples_dir / "valuations_sample.yaml"
+        if candidate_val.is_file():
+            effective_valuations_path = candidate_val
+    sectors, theses, valuations = _load_pdi_inputs(effective_valuations_path)
 
     use_live_prices = (data_source == "supabase") if live_prices is None else live_prices
     if use_live_prices and snapshot.positions:
@@ -533,6 +543,12 @@ def _cmd_daily_briefing(
         as_of=snapshot.as_of,
     )
 
+    dca_plan = None
+    rebalance_report = None
+    if constitution.allocation_strategy is not None:
+        dca_plan = route_monthly_dca(snapshot, constitution, diagnostics=diagnostics)
+        rebalance_report = check_rebalance_5_25(snapshot, constitution)
+
     pdi_result = evaluate_portfolio_decisions(
         snapshot,
         constitution,
@@ -549,6 +565,8 @@ def _cmd_daily_briefing(
         pdi_result,
         constitution,
         diagnostics=diagnostics,
+        dca_plan=dca_plan,
+        rebalance_report=rebalance_report,
     )
 
     email_sent = send_briefing_email(briefing, EmailConfig.from_env(), dry_run=dry_run)
@@ -563,6 +581,17 @@ def _cmd_daily_briefing(
                 "is_no_action": briefing.is_no_action,
                 "subject": briefing.subject,
                 "email_sent": email_sent,
+                "dca_routing": (
+                    [
+                        {"symbol": ln.symbol, "allocated_usd": str(ln.allocated_usd)}
+                        for ln in dca_plan.lines
+                    ]
+                    if dca_plan is not None
+                    else []
+                ),
+                "rebalance_needed": (
+                    rebalance_report.needs_rebalance if rebalance_report is not None else False
+                ),
                 "recommendations": [
                     {
                         "symbol": r.symbol,
@@ -745,7 +774,7 @@ def build_parser() -> argparse.ArgumentParser:
     brief_parser.add_argument(
         "--valuations",
         type=Path,
-        default=Path("data/samples/valuations_sample.yaml"),
+        default=None,
     )
     brief_parser.add_argument(
         "--source",
@@ -819,7 +848,94 @@ def build_parser() -> argparse.ArgumentParser:
         help="Use deterministic offline sample data instead of live market APIs.",
     )
 
+    dca_p = subparsers.add_parser(
+        "route-dca",
+        help="Run Step A deterministic monthly DCA routing (PRD v1.4 §5.1).",
+    )
+    dca_p.add_argument("--config", type=Path, default=Path("config/investment_constitution.yaml"))
+    dca_p.add_argument("--samples-dir", type=Path, default=Path("data/samples"))
+    dca_p.add_argument("--source", choices=["auto", "csv", "supabase"], default="auto")
+    dca_p.add_argument("--amount", type=Decimal, default=None)
+    dca_p.add_argument("--offline", action="store_true")
+    dca_p.add_argument(
+        "--format",
+        choices=["markdown", "json"],
+        default="markdown",
+        dest="output_format",
+    )
+
+    reb_p = subparsers.add_parser(
+        "check-rebalance",
+        help="Run Step A 5/25 threshold rebalancing & prohibited-asset check (PRD v1.4 §5.2).",
+    )
+    reb_p.add_argument("--config", type=Path, default=Path("config/investment_constitution.yaml"))
+    reb_p.add_argument("--samples-dir", type=Path, default=Path("data/samples"))
+    reb_p.add_argument("--source", choices=["auto", "csv", "supabase"], default="auto")
+    reb_p.add_argument(
+        "--format",
+        choices=["markdown", "json"],
+        default="markdown",
+        dest="output_format",
+    )
+
+    alloc_p = subparsers.add_parser(
+        "set-allocation",
+        help="Switch active allocation preset or set custom sleeve weight overrides.",
+    )
+    alloc_p.add_argument("--config", type=Path, default=Path("config/investment_constitution.yaml"))
+    alloc_p.add_argument("--preset", default=None)
+    alloc_p.add_argument(
+        "--override",
+        action="append",
+        default=[],
+        help=(
+            "Sleeve override as SYMBOL=PCT (repeatable, "
+            "e.g. --override VOO=40 --override QQQM=15)."
+        ),
+    )
+    alloc_p.add_argument("--clear-overrides", action="store_true")
+
     return parser
+
+
+def _resolve_snapshot_for_cli(
+    *,
+    constitution: InvestmentConstitution,
+    samples_dir: Path,
+    source: str,
+) -> PortfolioSnapshot:
+    active = set(constitution.confirmed_baseline.active_brokers)
+    if source in {"auto", "supabase"}:
+        repo = _build_supabase_repo()
+        if repo is not None:
+            persisted = repo.latest_snapshot(passed_only=True, active_brokers=sorted(active))
+            if persisted is not None:
+                return persisted[1]
+            if source == "supabase":
+                raise RuntimeError("No valid persisted snapshot found in Supabase.")
+        elif source == "supabase":
+            raise RuntimeError(
+                "--source supabase requested, but SUPABASE_URL / SUPABASE_SERVICE_ROLE_KEY "
+                "are not configured."
+            )
+
+    fid_pos = samples_dir / "fidelity_positions_sample.csv" if "fidelity" in active else None
+    fid_tx = samples_dir / "fidelity_transactions_sample.csv" if "fidelity" in active else None
+    if "robinhood" in active:
+        rh_110k = samples_dir / "robinhood_110k_sample.csv"
+        rh_pos = rh_110k if rh_110k.exists() else samples_dir / "robinhood_positions_sample.csv"
+        rh_tx = samples_dir / "robinhood_transactions_sample.csv"
+    else:
+        rh_pos = None
+        rh_tx = None
+    snapshot, _ = _build_snapshot_from_inputs(
+        fidelity_positions=fid_pos,
+        robinhood_positions=rh_pos,
+        fidelity_tx=fid_tx,
+        robinhood_tx=rh_tx,
+        as_of_date=date(2026, 11, 27),
+    )
+    return snapshot
 
 
 def _cmd_diagnose(
@@ -834,6 +950,113 @@ def _cmd_diagnose(
         print(report.model_dump_json(indent=2))
     else:
         print(format_diagnostics_markdown(report))
+    return 0
+
+
+def _cmd_route_dca(
+    *,
+    config_path: Path,
+    samples_dir: Path,
+    source: str,
+    amount: Decimal | None,
+    offline: bool,
+    output_format: str,
+) -> int:
+    constitution = load_constitution(config_path)
+    snapshot = _resolve_snapshot_for_cli(
+        constitution=constitution,
+        samples_dir=samples_dir,
+        source=source,
+    )
+    diag_provider = build_default_offline_provider() if offline else None
+    core_syms = (
+        [
+            k
+            for k, s in constitution.allocation_strategy.resolved_sleeves().items()
+            if s.dca_eligible
+        ]
+        if constitution.allocation_strategy is not None
+        else None
+    )
+    diagnostics = run_diagnostics(
+        symbols=core_syms,
+        provider=diag_provider,
+        as_of=snapshot.as_of,
+    )
+    dca_plan = route_monthly_dca(
+        snapshot,
+        constitution,
+        amount_usd=amount,
+        diagnostics=diagnostics,
+    )
+    rebalance = check_rebalance_5_25(snapshot, constitution)
+    if output_format == "json":
+        print(dca_plan.model_dump_json(indent=2))
+    else:
+        print(format_strategy_markdown(dca_plan, rebalance))
+    return 0
+
+
+def _cmd_check_rebalance(
+    *,
+    config_path: Path,
+    samples_dir: Path,
+    source: str,
+    output_format: str,
+) -> int:
+    constitution = load_constitution(config_path)
+    snapshot = _resolve_snapshot_for_cli(
+        constitution=constitution,
+        samples_dir=samples_dir,
+        source=source,
+    )
+    rebalance = check_rebalance_5_25(snapshot, constitution)
+    if output_format == "json":
+        print(rebalance.model_dump_json(indent=2))
+    else:
+        dca_plan = route_monthly_dca(snapshot, constitution)
+        print(format_strategy_markdown(dca_plan, rebalance))
+    return 0
+
+
+def _cmd_set_allocation(
+    *,
+    config_path: Path,
+    preset: str | None,
+    overrides: list[str],
+    clear_overrides: bool,
+) -> int:
+    constitution = load_constitution(config_path)
+    if constitution.allocation_strategy is None:
+        raise ValueError("allocation_strategy is not configured in constitution YAML.")
+    strat = constitution.allocation_strategy
+    if preset:
+        strat.active_preset = preset
+    if clear_overrides:
+        strat.custom_overrides = {}
+    for item in overrides:
+        if "=" not in item:
+            raise ValueError(f"Invalid --override '{item}': expected SYMBOL=PCT.")
+        sym, pct_str = item.split("=", 1)
+        strat.custom_overrides[sym.strip().upper()] = Decimal(pct_str.strip())
+
+    # Validate sum == 100% and cash floor before saving
+    validated = constitution.model_validate(constitution.model_dump())
+    save_constitution(validated, config_path)
+    resolved = validated.allocation_strategy.resolved_sleeves()  # type: ignore[union-attr]
+    print(
+        json.dumps(
+            {
+                "active_preset": validated.allocation_strategy.active_preset,  # type: ignore[union-attr]
+                "custom_overrides": {
+                    k: str(v) for k, v in validated.allocation_strategy.custom_overrides.items()  # type: ignore[union-attr]
+                },
+                "resolved_weights_pct": {k: str(s.target_pct) for k, s in resolved.items()},
+                "status": "VALID",
+            },
+            indent=2,
+        )
+    )
     return 0
 
 
@@ -948,6 +1171,29 @@ def main(argv: list[str] | None = None) -> int:
             symbols=args.symbols,
             output_format=args.output_format,
             offline=args.offline,
+        )
+    if args.command == "route-dca":
+        return _cmd_route_dca(
+            config_path=args.config,
+            samples_dir=args.samples_dir,
+            source=args.source,
+            amount=args.amount,
+            offline=args.offline,
+            output_format=args.output_format,
+        )
+    if args.command == "check-rebalance":
+        return _cmd_check_rebalance(
+            config_path=args.config,
+            samples_dir=args.samples_dir,
+            source=args.source,
+            output_format=args.output_format,
+        )
+    if args.command == "set-allocation":
+        return _cmd_set_allocation(
+            config_path=args.config,
+            preset=args.preset,
+            overrides=args.override,
+            clear_overrides=args.clear_overrides,
         )
     return 1
 

@@ -127,8 +127,8 @@ def test_run_diagnostics_default_watchlist_and_formatter() -> None:
         provider=provider,
         as_of=datetime(2026, 11, 28, 14, 0, tzinfo=UTC),
     )
-    assert report.watchlist == ["VOO", "QQQM", "SCHD", "MSFT"]
-    assert len(report.diagnostics) == 4
+    assert report.watchlist == ["VOO", "QQQM", "SCHD", "VXUS", "SGOV", "MSFT"]
+    assert len(report.diagnostics) == 6
     md = format_diagnostics_markdown(report)
     assert "VOO" in md
     assert "QQQM" in md

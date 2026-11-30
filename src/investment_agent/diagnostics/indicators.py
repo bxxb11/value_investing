@@ -136,12 +136,26 @@ def compute_etf_dual_pe_with_outliers(
         rec_ver = "raw"
         rec_reason = "前十大核心成分股均处于正常 P/E 区间（5x–100x），无需剔除异常值。"
 
+    valid_f_sum = sum(
+        w for _, w, _, f in constituents if w > 0 and f is not None and math.isfinite(f) and f > 0
+    )
+    valid_t_sum = sum(
+        w for _, w, t, _ in constituents if w > 0 and t is not None and math.isfinite(t) and t > 0
+    )
+    ref_valid = valid_f_sum if raw_f is not None else valid_t_sum
+    true_fund_cov = (
+        round(min(100.0, ref_valid * 100.0), 2)
+        if total_w <= 1.01
+        else (raw_f_cov if raw_f is not None else raw_t_cov)
+    )
+
     return {
         "raw_trailing_pe": raw_t,
         "raw_forward_pe": raw_f,
         "clean_trailing_pe": clean_t,
         "clean_forward_pe": clean_f,
         "coverage_pct": raw_f_cov if raw_f is not None else raw_t_cov,
+        "true_fund_coverage_pct": true_fund_cov,
         "outliers": outliers,
         "recommended_version": rec_ver,
         "recommendation_reason": rec_reason,
@@ -358,11 +372,11 @@ def classify_valuation_regime(
         return ValuationRegime.UNKNOWN
 
     avg_pct = mean(pcts)
-    if avg_pct <= 25.0:
+    if avg_pct <= 20.0:
         return ValuationRegime.UNDERVALUED
-    if avg_pct >= 75.0:
+    if avg_pct >= 80.0:
         return ValuationRegime.OVERVALUED
-    if erp_pct is not None and erp_pct < -0.5 and avg_pct >= 65.0:
+    if erp_pct is not None and erp_pct < -0.5 and avg_pct >= 70.0:
         return ValuationRegime.OVERVALUED
     return ValuationRegime.FAIR
 

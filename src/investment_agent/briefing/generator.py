@@ -12,6 +12,11 @@ from investment_agent.diagnostics.formatter import format_diagnostics_markdown
 from investment_agent.diagnostics.models import DiagnosticsReport
 from investment_agent.models.domain import PortfolioSnapshot
 from investment_agent.pdi.models import PDIAction, PDIRunResult
+from investment_agent.strategy import (
+    DCARoutingPlan,
+    RebalanceReport,
+    format_strategy_markdown,
+)
 
 
 class BriefingDocument(BaseModel):
@@ -24,12 +29,40 @@ class BriefingDocument(BaseModel):
     html_body: str
 
 
+def _render_strategy_html(
+    dca_plan: DCARoutingPlan | None,
+    rebalance: RebalanceReport | None,
+) -> str:
+    if dca_plan is None or rebalance is None:
+        return ""
+    dca_rows = "".join(
+        f"<li><strong>{escape(ln.symbol)}</strong>: ${escape(str(ln.allocated_usd))} "
+        f"(Actual {escape(str(ln.actual_pct))}% vs Target {escape(str(ln.target_pct))}%, "
+        f"{escape(ln.regime_note)})</li>"
+        for ln in dca_plan.lines
+    )
+    alerts = (
+        "<ul>" + "".join(f"<li>{escape(a)}</li>" for a in rebalance.action_items) + "</ul>"
+        if rebalance.action_items
+        else "<p>All sleeves within 5/25 tolerance bands.</p>"
+    )
+    return (
+        f"<h3>Step A DCA Routing (${escape(str(dca_plan.total_amount_usd))} | "
+        f"Preset: {escape(dca_plan.active_preset)})</h3>"
+        f"<ul>{dca_rows}</ul>"
+        f"<h4>5/25 Rebalance &amp; Guardrail Check</h4>"
+        f"{alerts}"
+    )
+
+
 def generate_daily_briefing(
     snapshot: PortfolioSnapshot,
     pdi_result: PDIRunResult,
     constitution: InvestmentConstitution,
     *,
     diagnostics: DiagnosticsReport | None = None,
+    dca_plan: DCARoutingPlan | None = None,
+    rebalance_report: RebalanceReport | None = None,
 ) -> BriefingDocument:
     """Render a low-friction daily briefing following PRD §3.2 & §7.1."""
     date_label = snapshot.as_of.date().isoformat()
@@ -73,6 +106,13 @@ def generate_daily_briefing(
         not actionable and not pdi_result.ips_warnings and not pdi_result.drawdown_review_triggered
     )
 
+    strategy_block = (
+        f"\n\n{format_strategy_markdown(dca_plan, rebalance_report)}"
+        if (dca_plan is not None and rebalance_report is not None)
+        else ""
+    )
+    strategy_html = _render_strategy_html(dca_plan, rebalance_report)
+
     if is_no_action:
         dca_amt = constitution.get_parameter_decimal("dca_amount_usd")
         dca_freq = constitution.parameters["dca_frequency"].value
@@ -84,6 +124,7 @@ def generate_daily_briefing(
             f"Cash: ${snapshot.total_cash}\n"
             f"Active Brokers: {active_brokers} | Basis Dates: {basis_str} | "
             f"Data Quality: {snapshot.dq_report.status.value}"
+            f"{strategy_block}"
             f"{diag_block}"
         )
         diag_html = (
@@ -99,6 +140,7 @@ def generate_daily_briefing(
             f"<p>NLV: <strong>${escape(str(snapshot.net_liquidation_value))}</strong> | "
             f"Cash: ${escape(str(snapshot.total_cash))} | "
             f"Basis: {escape(basis_str)}</p>"
+            f"{strategy_html}"
             f"{diag_html}"
         )
         return BriefingDocument(
@@ -157,6 +199,9 @@ def generate_daily_briefing(
             + "</li>"
         )
 
+    if strategy_block:
+        lines.append(strategy_block.strip())
+        lines.append("")
     if diagnostics:
         lines.append(format_diagnostics_markdown(diagnostics))
 
@@ -173,6 +218,7 @@ def generate_daily_briefing(
         f"<p><strong>NLV:</strong> ${escape(str(snapshot.net_liquidation_value))} | "
         f"<strong>Cash:</strong> ${escape(str(snapshot.total_cash))} | "
         f"<strong>Basis:</strong> {escape(basis_str)}</p>"
+        f"{strategy_html}"
         f"<ul>{''.join(html_cards)}</ul>"
         f"{diag_html}"
     )
