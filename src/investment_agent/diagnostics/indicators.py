@@ -297,6 +297,49 @@ def compute_drawdown_52w(closes: list[float], window: int = 252) -> float | None
     return round(((closes[-1] / peak) - 1.0) * 100.0, 2)
 
 
+def compute_hv20_and_rank(
+    closes: list[float],
+    *,
+    iv_pct: float | None = None,
+    hv_window: int = 20,
+    lookback_days: int = 252,
+) -> tuple[float | None, str]:
+    """Compute 52W HV20 volatility rank using live 30DTE IV (>2%) or HV20-Proxy fallback."""
+    if len(closes) < hv_window + 2:
+        return None, ""
+
+    rets: list[float] = []
+    for i in range(1, len(closes)):
+        if closes[i - 1] > 0 and closes[i] > 0:
+            rets.append(math.log(closes[i] / closes[i - 1]))
+    if len(rets) < hv_window:
+        return None, ""
+
+    hv_series = [
+        stdev(rets[i - hv_window : i]) * math.sqrt(252.0) * 100.0
+        for i in range(hv_window, len(rets) + 1)
+    ]
+    hv_1y = hv_series[-lookback_days:]
+    if not hv_1y:
+        return None, ""
+
+    hv_min = min(hv_1y)
+    hv_max = max(hv_1y)
+    hv_curr = hv_1y[-1]
+    span = hv_max - hv_min
+
+    if iv_pct is not None and math.isfinite(iv_pct) and iv_pct > 2.0:
+        rank = (
+            50.0
+            if span <= 0
+            else round(max(0.0, min(100.0, (iv_pct - hv_min) / span * 100.0)), 1)
+        )
+        return rank, f"30DTE IV ({iv_pct:.1f}%) vs 52W HV20 [{hv_min:.1f}%–{hv_max:.1f}%]"
+
+    rank = 50.0 if span <= 0 else round(max(0.0, min(100.0, (hv_curr - hv_min) / span * 100.0)), 1)
+    return rank, f"HV20-Proxy ({hv_curr:.1f}%) vs 52W HV20 [{hv_min:.1f}%–{hv_max:.1f}%]"
+
+
 def classify_valuation_regime(
     pe_5y_pct: float | None,
     pe_10y_pct: float | None,

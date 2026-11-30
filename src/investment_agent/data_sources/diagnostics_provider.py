@@ -455,18 +455,36 @@ class HybridDiagnosticsDataProvider:
                     "Historical 5Y/10Y P/E series requires FMP_API_KEY; percentile marked N/A."
                 )
 
-        # Approximate IV Rank vs 1Y realized volatility if options chain exists
-        iv_rank: float | None = None
+        # Compute 52W HV20-based IV Rank (30DTE ATM IV when >2%, else HV20-Proxy)
+        from investment_agent.diagnostics.indicators import compute_hv20_and_rank
+
+        iv_pct: float | None = None
         try:
             exps = ticker.options
             if exps and daily_closes:
-                chain = ticker.option_chain(exps[0])
-                calls = chain.calls
+                today_d = date.today()
+                valid_exps = [
+                    (abs((date.fromisoformat(e) - today_d).days - 30), e)
+                    for e in exps
+                    if (date.fromisoformat(e) - today_d).days >= 14
+                ]
+                target_exp = min(valid_exps)[1] if valid_exps else exps[0]
+                calls = ticker.option_chain(target_exp).calls
                 if not calls.empty and "impliedVolatility" in calls:
-                    iv_med = float(calls["impliedVolatility"].dropna().median()) * 100.0
-                    iv_rank = round(max(0.0, min(100.0, (iv_med - 10.0) / 40.0 * 100.0)), 1)
+                    spot = daily_closes[-1]
+                    atm_calls = calls[
+                        (calls["strike"] >= spot * 0.95) & (calls["strike"] <= spot * 1.05)
+                    ]
+                    target_calls = atm_calls if not atm_calls.empty else calls
+                    iv_series = target_calls["impliedVolatility"].dropna()
+                    if not iv_series.empty:
+                        iv_pct = float(iv_series.median()) * 100.0
         except Exception:
             pass
+
+        iv_rank, iv_note = compute_hv20_and_rank(daily_closes, iv_pct=iv_pct)
+        if iv_note.startswith("HV20-Proxy"):
+            warnings.append(f"期权链 IV 盘外归零或缺失，IV Rank 自动降级为 {iv_note}。")
 
         return RawDiagnosticsInput(
             symbol=sym,

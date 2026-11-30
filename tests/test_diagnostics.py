@@ -32,6 +32,7 @@ from investment_agent.diagnostics.indicators import (
     compute_erp,
     compute_etf_dual_pe_with_outliers,
     compute_historical_pe_stats,
+    compute_hv20_and_rank,
     compute_rsi,
     compute_sma_and_extension,
     weighted_harmonic_mean_pe,
@@ -237,3 +238,14 @@ def test_dual_pe_with_outliers_recommends_clean_on_cyclical_distortion() -> None
     assert len(outliers) == 2
     syms = {o.symbol for o in outliers}
     assert syms == {"MU", "TSLA"}
+
+
+def test_hv20_and_rank_live_iv_and_proxy_fallback() -> None:
+    closes = [100.0 * (1.0 + 0.005 * ((-1) ** i)) for i in range(260)]
+    rank_live, note_live = compute_hv20_and_rank(closes, iv_pct=25.0)
+    assert rank_live is not None and 0.0 <= rank_live <= 100.0
+    assert "30DTE IV" in note_live
+
+    rank_proxy, note_proxy = compute_hv20_and_rank(closes, iv_pct=0.0)
+    assert rank_proxy is not None and 0.0 <= rank_proxy <= 100.0
+    assert "HV20-Proxy" in note_proxy
