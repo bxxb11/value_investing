@@ -12,10 +12,6 @@ from typing import Protocol
 
 import httpx
 
-from investment_agent.diagnostics.indicators import (
-    compute_etf_dual_pe_with_outliers,
-    weighted_harmonic_mean_pe,
-)
 from investment_agent.diagnostics.models import OutlierCompany
 
 
@@ -311,6 +307,8 @@ class HybridDiagnosticsDataProvider:
         constituents: list[tuple[str, float, float | None, float | None]],
     ) -> list[float]:
         """Synthesize ETF 5Y historical P/E via Weighted Harmonic Mean of top holdings."""
+        from investment_agent.diagnostics.indicators import weighted_harmonic_mean_pe
+
         if not self._fmp_api_key or not constituents:
             return []
         top = constituents[:10]
@@ -337,6 +335,8 @@ class HybridDiagnosticsDataProvider:
 
     def fetch_ticker_input(self, symbol: str) -> RawDiagnosticsInput:
         import yfinance as yf
+
+        from investment_agent.diagnostics.indicators import compute_etf_dual_pe_with_outliers
 
         sym = symbol.strip().upper()
         yf_sym = sym.replace(".", "-")
@@ -424,7 +424,10 @@ class HybridDiagnosticsDataProvider:
                     t_pe = raw_t_pe if raw_t_pe is not None else t_pe
                     f_pe = raw_f_pe if raw_f_pe is not None else f_pe
 
-                methodology = f"Weighted Harmonic Mean (Top-15 holdings coverage {etf_cov}%)"
+                methodology = (
+                    f"Weighted Harmonic Mean (Top-15 holdings coverage {etf_cov}%); "
+                    "5Y历史P/E采用当前前10大成分股权重回溯合成"
+                )
             elif t_pe is not None:
                 methodology = "yfinance ETF trailingPE (Forward PE unavailable)"
                 warnings.append("ETF Forward P/E unavailable; ERP uses Trailing P/E fallback.")
@@ -435,7 +438,11 @@ class HybridDiagnosticsDataProvider:
             hist_pe_5y = self._synthesize_etf_5y_historical_pe(constituents)
             if hist_pe_5y:
                 sources.append("FMP (5Y Holdings Synthesis)")
-                warnings.append("10Y P/E 序列受限于 FMP 免费版 5Y 窗口，按 PRD 降级为 N/A。")
+                warnings.append(
+                    "历史5Y P/E口径局限：受限于免费API无历史ETF持仓权重且Constitution禁止未授权网页"
+                    "抓取，当前采用“最新前10大成分股+当前权重”回溯合成过去5年P/E，存在权重漂移与幸存者"
+                    "偏差（如高成长/周期股当前权重高于历史），且10Y序列受限于FMP免费版窗口按PRD降级为N/A。"
+                )
             else:
                 warnings.append("ETF 5Y/10Y 历史 P/E 序列暂不可用，分位按 PRD 降级为 N/A。")
         else:
