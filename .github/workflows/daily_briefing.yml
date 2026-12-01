@@ -9,7 +9,7 @@ on:
       dry_run:
         description: "Run without sending email"
         required: false
-        default: "true"
+        default: "false"
         type: string
 
 jobs:
@@ -36,7 +36,7 @@ jobs:
           SMTP_PASSWORD: ${{ secrets.SMTP_PASSWORD }}
           FMP_API_KEY: ${{ secrets.FMP_API_KEY }}
         run: |
-          if [ "${{ github.event.inputs.dry_run }}" = "false" ] && [ -n "$BRIEFING_EMAIL_TO" ]; then
+          if [ "${{ github.event.inputs.dry_run }}" != "true" ] && [ -n "$BRIEFING_EMAIL_TO" ]; then
             uv run python -m investment_agent daily-briefing --source auto
           else
             uv run python -m investment_agent daily-briefing --source auto --dry-run
