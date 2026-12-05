@@ -4,7 +4,7 @@ A deterministic, recommend-only personal investment decision and portfolio manag
 
 > **Note on `skill/`:** The existing [skill/SKILL.md](skill/SKILL.md) and its `references/` framework remain completely intact and serve as the institutional value-investing research methodology reference.
 >
-> **Personal Investment Insights Reference（个人投资心得）:** See [docs/investment_insights_reference.md](docs/investment_insights_reference.md) for the structured index and project integration map of the live personal handbook [估值的艺术-公司估值方法手册](https://docs.google.com/document/d/1pRrAZlVEdUY6kbWvhtjHUKVbUzGxma-if-TX9rd-v84/edit?tab=t.0) (covering valuation methods, 《投资心理学》 behavioral finance rules, Buffett / 5+2 research frameworks, and MCD/LLY/PLTR case studies).
+> **Personal Investment Insights Reference（个人投资心得）:** See [docs/investment_insights_reference.md](docs/investment_insights_reference.md) for the structured index and project integration map of the live personal handbook [估值的艺术-公司估值方法手册](https://docs.google.com/document/d/1pRrAZlVEdUY6kbWvhtjHUKVbUzGxma-if-TX9rd-v84/edit?tab=t.0) (covering valuation methods, 《投资心理学》 behavioral finance rules, Buffett / 5+2 research frameworks, and MCD/LLY/PLTR case studies), and [docs/investment_consensus_matrix.md](docs/investment_consensus_matrix.md) for the 10-book cross-school consensus matrix mapped to the P0–P4 decision engine.
 
 ## Current Scope Implemented (Phase 0 – Phase 2 + Robinhood Zero-CSV Sync)
 

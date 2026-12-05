@@ -10,6 +10,7 @@
 
 | 分类 | Tab 标题 | 直达链接 | 核心内容摘要 | 对应项目集成点 |
 | :--- | :--- | :--- | :--- | :--- |
+| **跨书共识** | **十大经典共识** | [打开 Tab](https://docs.google.com/document/d/1pRrAZlVEdUY6kbWvhtjHUKVbUzGxma-if-TX9rd-v84/edit?tab=t.yoimf4rdr90) | 精选个人书架 10 本跨流派投资经典（巴菲特、芒格、马克斯、林奇、豪泽尔、李录、邱国鹭、段永平、塔勒布、马尔基尔），提炼 9 大高共识铁律、4 大流派分歧边界与 P0–P4 系统映射（仓库完整版见 [investment_consensus_matrix.md](investment_consensus_matrix.md)）。 | 全栈 P0–P4 决策矩阵、`config/investment_constitution.yaml`、Pre-Trade Challenge |
 | **估值与财报** | **《估值的艺术》** | [打开 Tab](https://docs.google.com/document/d/1pRrAZlVEdUY6kbWvhtjHUKVbUzGxma-if-TX9rd-v84/edit?tab=t.0) | 尼古拉斯·斯密德林第 7–9 章提炼：四层估值架构（A 相对倍数筛选 → C 公允倍数定价 → B 绝对估值 DCF / 反向 DCF → D 清算/净流动资产兜底）、20 种估值方法对照表、决策树、公式速查与 10 大常见陷阱。核心理念：**倍数是折叠起来的 DCF**。 | `skill/references/valuation-methods.md`、P3 Valuation Margin of Safety、Google Sheets `Valuation Anchors` |
 | **投资心理学** | **《投资心理学》** | [打开 Tab](https://docs.google.com/document/d/1pRrAZlVEdUY6kbWvhtjHUKVbUzGxma-if-TX9rd-v84/edit?tab=t.dg41tal86ps7) | `[日]上冈正明`《投资心理学：给普通人的顶级投资法则》微信读书 Top 20 最受欢迎划线精选与个人笔记：入场点与钟摆规律、损失厌恶/参照依赖/敏感度递减/禀赋效应等行为偏差、FOMO 与情绪隔离、逆向思维及防呆实操机制。 | P4 Market Sentiment、5-Question Pre-Trade Challenge、`Decision Log`、`skill/references/contrarian-signals.md` |
 | **估值与财报** | **美投 - 看财报** | [打开 Tab](https://docs.google.com/document/d/1pRrAZlVEdUY6kbWvhtjHUKVbUzGxma-if-TX9rd-v84/edit?tab=t.vkb7a9mcbcjb) | 快速看财报、盈利模式拆解、管理层评估与 P/E 估值实务要点。 | `skill/references/earnings-quality-framework.md`、Step 3 Earnings Quality |
