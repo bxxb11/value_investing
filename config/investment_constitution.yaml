@@ -1,5 +1,5 @@
-version: "1.1"
-updated_at: "2026-11-29T23:25:00-08:00"
+version: "1.2"
+updated_at: "2026-12-06T23:50:00-08:00"
 execution_mode: "RECOMMEND_ONLY"
 
 confirmed_baseline:
@@ -17,6 +17,7 @@ confirmed_baseline:
   data_sources:
     prices: yfinance
     fundamentals: sec_edgar
+    macro_credit_rates: fred_csv
   storage:
     primary_db: supabase_postgresql
     companion_sheet: google_sheets
@@ -105,6 +106,25 @@ allocation_strategy:
   min_dca_ticket_usd: 150
   rebalance_abs_band_pct: 5
   rebalance_rel_band_pct: 25
+  # Scheme 5+3 Fusion: Static 5% SGOV floor + Tri-Factor (ECY + BAA10Y + VIX/ATH DD) crisis deployment
+  # routed through the same underweight Core ETF sleeve logic (zero-sell, zero-satellite).
+  shield_deployment:
+    enabled: true
+    mode: "static_5pct"
+    benchmark_symbol: "VOO"
+    t1_baa10y_min_pct: 3.0
+    t1_vix_min: 35
+    t1_drawdown_max_pct: -15
+    t1_drawdown_ecy_min_pct: 2.0
+    t1_deploy_fraction_pct: 40
+    t2_baa10y_min_pct: 3.5
+    t2_vix_min: 45
+    t2_drawdown_max_pct: -25
+    t2_deploy_fraction_pct: 55
+    min_operational_floor_pct: 0.5
+    refill_drawdown_min_pct: -5
+    refill_baa10y_max_pct: 2.6
+    deployment_routing: "core_etf_routing"
   prohibited_symbols:
     - TQQQ
     - SQQQ
@@ -221,3 +241,11 @@ revision_history:
       Added flexible Step A allocation_strategy with presets and custom_overrides;
       activated aggressive_compounder_80_5_15 (35% VOO / 20% QQQM / 15% SCHD-CGDV /
       10% VXUS / 5% SGOV-Cash / 15% Satellite) and prohibited leveraged/thematic list.
+  - version: "1.2"
+    updated_at: "2026-12-06T23:50:00-08:00"
+    summary: >
+      Activated Scheme 5+3 Fusion (Multi-Sleeve Core ETF Underweight Routing + Static 5% SGOV
+      Tri-Factor Shield Deployment): monitors FRED BAA10Y credit spread, Shiller/Live ECY valuation
+      gate, and VIX/VOO ATH drawdown; deploys 40% (T1) / 55% (T2) of deployable SGOV into
+      underweight Core ETFs during crises and gates SGOV refill until calm recovery (DD > -5% &
+      BAA10Y < 2.6%).

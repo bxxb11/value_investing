@@ -103,6 +103,33 @@ class AllocationPreset(BaseModel):
     sleeves: dict[str, SleeveTarget] = Field(min_length=1)
 
 
+class ShieldDeploymentConfig(BaseModel):
+    """Scheme 5+3 Tri-Factor SGOV Shield deployment rules (ECY + BAA10Y + VIX/ATH DD)."""
+
+    enabled: bool = True
+    mode: str = "static_5pct"
+    benchmark_symbol: str = "VOO"
+    t1_baa10y_min_pct: Decimal = Field(default=Decimal("3.0"), gt=Decimal("0"))
+    t1_vix_min: Decimal = Field(default=Decimal("35"), gt=Decimal("0"))
+    t1_drawdown_max_pct: Decimal = Field(default=Decimal("-15"), lt=Decimal("0"))
+    t1_drawdown_ecy_min_pct: Decimal = Field(default=Decimal("2.0"))
+    t1_deploy_fraction_pct: Decimal = Field(
+        default=Decimal("40"), gt=Decimal("0"), le=Decimal("100")
+    )
+    t2_baa10y_min_pct: Decimal = Field(default=Decimal("3.5"), gt=Decimal("0"))
+    t2_vix_min: Decimal = Field(default=Decimal("45"), gt=Decimal("0"))
+    t2_drawdown_max_pct: Decimal = Field(default=Decimal("-25"), lt=Decimal("0"))
+    t2_deploy_fraction_pct: Decimal = Field(
+        default=Decimal("55"), gt=Decimal("0"), le=Decimal("100")
+    )
+    min_operational_floor_pct: Decimal = Field(
+        default=Decimal("0.5"), ge=Decimal("0"), lt=Decimal("5")
+    )
+    refill_drawdown_min_pct: Decimal = Field(default=Decimal("-5"), le=Decimal("0"))
+    refill_baa10y_max_pct: Decimal = Field(default=Decimal("2.6"), gt=Decimal("0"))
+    deployment_routing: str = "core_etf_routing"
+
+
 class AllocationStrategyConfig(BaseModel):
     """Flexible Step A allocation strategy with presets, custom overrides, and guardrails."""
 
@@ -113,6 +140,7 @@ class AllocationStrategyConfig(BaseModel):
     min_dca_ticket_usd: Decimal = Field(default=Decimal("150"), ge=Decimal("0"))
     rebalance_abs_band_pct: Decimal = Field(default=Decimal("5"), gt=Decimal("0"))
     rebalance_rel_band_pct: Decimal = Field(default=Decimal("25"), gt=Decimal("0"))
+    shield_deployment: ShieldDeploymentConfig = Field(default_factory=ShieldDeploymentConfig)
 
     def resolved_sleeves(self) -> dict[str, SleeveTarget]:
         """Return active preset sleeves with custom_overrides applied."""

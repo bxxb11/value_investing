@@ -16,7 +16,7 @@ from investment_agent.config.constitution import (
 
 def test_load_repo_constitution_v1_confirmed_values() -> None:
     constitution = load_constitution(Path("config/investment_constitution.yaml"))
-    assert constitution.version == "1.1"
+    assert constitution.version == "1.2"
     assert constitution.execution_mode == "RECOMMEND_ONLY"
     assert constitution.confirmed_baseline.brokers == ["fidelity", "robinhood"]
     assert constitution.confirmed_baseline.active_brokers == ["robinhood"]
@@ -37,6 +37,11 @@ def test_load_repo_constitution_v1_confirmed_values() -> None:
         "fidelity_roth_ira": "roth_ira",
         "robinhood_taxable": "taxable",
     }
+    assert constitution.allocation_strategy is not None
+    shield = constitution.allocation_strategy.shield_deployment
+    assert shield.enabled is True
+    assert shield.mode == "static_5pct"
+    assert shield.deployment_routing == "core_etf_routing"
 
 
 def test_pending_parameter_cannot_be_blocking() -> None:

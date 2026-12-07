@@ -15,6 +15,9 @@ from investment_agent.pdi.models import PDIAction, PDIRunResult
 from investment_agent.strategy import (
     DCARoutingPlan,
     RebalanceReport,
+    ShieldDeploymentPlan,
+    ShieldRegime,
+    format_shield_markdown,
     format_strategy_markdown,
 )
 
@@ -27,6 +30,59 @@ class BriefingDocument(BaseModel):
     subject: str
     text_body: str
     html_body: str
+
+
+def _render_shield_html(shield_plan: ShieldDeploymentPlan | None) -> str:
+    if shield_plan is None:
+        return ""
+    m = shield_plan.macro_signals
+    baa = f"{m.baa10y_spread_pct}%" if m.baa10y_spread_pct is not None else "N/A"
+    vix = f"{m.vix}" if m.vix is not None else "N/A"
+    dd = f"{m.benchmark_drawdown_pct}%" if m.benchmark_drawdown_pct is not None else "N/A"
+    ecy = f"{m.ecy_pct}%" if m.ecy_pct is not None else "N/A"
+    curve = f"{m.t10y2y_spread_pct}%" if m.t10y2y_spread_pct is not None else "N/A"
+
+    if shield_plan.is_actionable_deployment:
+        border = "#b71c1c" if shield_plan.regime == ShieldRegime.DEPLOY_T2 else "#e65100"
+        bg = "#ffebee" if shield_plan.regime == ShieldRegime.DEPLOY_T2 else "#fff3e0"
+        deploy_rows = "".join(
+            f"<li><strong>{escape(ln.symbol)}</strong>: ${escape(str(ln.allocated_usd))} "
+            f"(Actual {escape(str(ln.actual_pct))}% vs Target {escape(str(ln.target_pct))}%, "
+            f"{escape(ln.regime_note)})</li>"
+            for ln in shield_plan.deployment_lines
+        )
+        triggers_html = "".join(
+            f"<li>{escape(c)}</li>" for c in shield_plan.triggered_conditions
+        )
+        return (
+            f'<div style="border-left:4px solid {border};background:{bg};padding:12px 14px;'
+            f'margin:12px 0;">'
+            f'<h3 style="margin:0 0 6px 0;color:{border};">'
+            f"SHIELD DEPLOY ALERT ({escape(shield_plan.regime.value)})</h3>"
+            f"<p><strong>{escape(shield_plan.headline)}</strong></p>"
+            f"<p>BAA10Y: <strong>{escape(baa)}</strong> | VIX: <strong>{escape(vix)}</strong> | "
+            f"{escape(m.benchmark_symbol)} DD: <strong>{escape(dd)}</strong> | "
+            f"ECY: <strong>{escape(ecy)}</strong> | T10Y2Y: {escape(curve)}</p>"
+            f"<ul>{triggers_html}</ul>"
+            f"<p><strong>Recommended SGOV Deployment "
+            f"(${escape(str(shield_plan.recommended_deploy_usd))} | RECOMMEND_ONLY):</strong></p>"
+            f"<ul>{deploy_rows}</ul>"
+            "</div>"
+        )
+
+    return (
+        '<div style="border-left:4px solid #1565c0;background:#f5f9ff;padding:10px 12px;'
+        'margin:10px 0;">'
+        f'<h4 style="margin:0 0 4px 0;color:#1565c0;">'
+        f"Macro Tri-Factor Shield ({escape(shield_plan.regime.value)})</h4>"
+        f"<p style=\"margin:0 0 4px 0;\">{escape(shield_plan.headline)}</p>"
+        f"<p style=\"margin:0;font-size:0.92em;\">BAA10Y: <strong>{escape(baa)}</strong> | "
+        f"VIX: <strong>{escape(vix)}</strong> | {escape(m.benchmark_symbol)} DD: "
+        f"<strong>{escape(dd)}</strong> | ECY: <strong>{escape(ecy)}</strong> | "
+        f"T10Y2Y: {escape(curve)} | Shield: {escape(str(shield_plan.shield_actual_pct))}% "
+        f"(Target {escape(str(shield_plan.shield_target_pct))}%)</p>"
+        "</div>"
+    )
 
 
 def _render_strategy_html(
@@ -63,12 +119,18 @@ def generate_daily_briefing(
     diagnostics: DiagnosticsReport | None = None,
     dca_plan: DCARoutingPlan | None = None,
     rebalance_report: RebalanceReport | None = None,
+    shield_plan: ShieldDeploymentPlan | None = None,
 ) -> BriefingDocument:
-    """Render a low-friction daily briefing following PRD §3.2 & §7.1."""
+    """Render a low-friction daily briefing following PRD §3.2, §7.1 & Scheme 5+3."""
     date_label = snapshot.as_of.date().isoformat()
     active_brokers = ", ".join(constitution.confirmed_baseline.active_brokers)
     basis_str = ", ".join(
         f"{broker}={dt}" for broker, dt in sorted(snapshot.broker_basis_dates.items())
+    )
+    effective_shield = (
+        shield_plan
+        if shield_plan is not None
+        else (dca_plan.shield_plan if dca_plan is not None else None)
     )
 
     if pdi_result.blocked_by_dq:
@@ -102,15 +164,20 @@ def generate_daily_briefing(
         if rec.action in {PDIAction.STRONG_BUY, PDIAction.TRIM, PDIAction.EXIT_REVIEW}
         or rec.conflict_resolution_note
     ]
+    shield_triggered = bool(effective_shield and effective_shield.is_actionable_deployment)
     is_no_action = (
-        not actionable and not pdi_result.ips_warnings and not pdi_result.drawdown_review_triggered
+        not actionable
+        and not pdi_result.ips_warnings
+        and not pdi_result.drawdown_review_triggered
+        and not shield_triggered
     )
 
     strategy_block = (
-        f"\n\n{format_strategy_markdown(dca_plan, rebalance_report)}"
+        f"\n\n{format_strategy_markdown(dca_plan, rebalance_report, shield_plan=effective_shield)}"
         if (dca_plan is not None and rebalance_report is not None)
-        else ""
+        else (f"\n\n{format_shield_markdown(effective_shield)}" if effective_shield else "")
     )
+    shield_html = _render_shield_html(effective_shield)
     strategy_html = _render_strategy_html(dca_plan, rebalance_report)
 
     if is_no_action:
@@ -140,6 +207,7 @@ def generate_daily_briefing(
             f"<p>NLV: <strong>${escape(str(snapshot.net_liquidation_value))}</strong> | "
             f"Cash: ${escape(str(snapshot.total_cash))} | "
             f"Basis: {escape(basis_str)}</p>"
+            f"{shield_html}"
             f"{strategy_html}"
             f"{diag_html}"
         )
@@ -151,7 +219,11 @@ def generate_daily_briefing(
             html_body=html_body,
         )
 
-    subject = f"[Decision Card] Portfolio Briefing — {date_label}"
+    if shield_triggered and effective_shield is not None:
+        tier_tag = "T2" if effective_shield.regime == ShieldRegime.DEPLOY_T2 else "T1"
+        subject = f"[SHIELD DEPLOY {tier_tag}] Portfolio Briefing — {date_label}"
+    else:
+        subject = f"[Decision Card] Portfolio Briefing — {date_label}"
     lines = [
         f"Personal Investment Agent — Daily Briefing ({date_label})",
         f"Execution Mode: {constitution.execution_mode} (Recommend Only)",
@@ -159,6 +231,9 @@ def generate_daily_briefing(
         f"Net Liquidation Value: ${snapshot.net_liquidation_value} | Cash: ${snapshot.total_cash}",
         "",
     ]
+    if shield_triggered and effective_shield is not None:
+        lines.append(f"*** {effective_shield.headline} ***")
+        lines.append("")
     if pdi_result.ips_warnings:
         lines.append("IPS & Risk Alerts:")
         lines.extend(f"- {w}" for w in pdi_result.ips_warnings)
@@ -218,6 +293,7 @@ def generate_daily_briefing(
         f"<p><strong>NLV:</strong> ${escape(str(snapshot.net_liquidation_value))} | "
         f"<strong>Cash:</strong> ${escape(str(snapshot.total_cash))} | "
         f"<strong>Basis:</strong> {escape(basis_str)}</p>"
+        f"{shield_html}"
         f"{strategy_html}"
         f"<ul>{''.join(html_cards)}</ul>"
         f"{diag_html}"

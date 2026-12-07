@@ -2,6 +2,8 @@
 
 from investment_agent.strategy.engine import (
     check_rebalance_5_25,
+    evaluate_shield_deployment,
+    format_shield_markdown,
     format_strategy_markdown,
     route_monthly_dca,
 )
@@ -10,6 +12,8 @@ from investment_agent.strategy.models import (
     DCARoutingPlan,
     RebalanceReport,
     RebalanceSleeveCheck,
+    ShieldDeploymentPlan,
+    ShieldRegime,
     SleeveDriftStatus,
 )
 
@@ -18,8 +22,12 @@ __all__ = [
     "DCARoutingPlan",
     "RebalanceReport",
     "RebalanceSleeveCheck",
+    "ShieldDeploymentPlan",
+    "ShieldRegime",
     "SleeveDriftStatus",
     "check_rebalance_5_25",
+    "evaluate_shield_deployment",
+    "format_shield_markdown",
     "format_strategy_markdown",
     "route_monthly_dca",
 ]
