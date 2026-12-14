@@ -1,17 +1,25 @@
-"""Daily 06:00 PT briefing generator supporting No-Action and Decision-Card modes."""
+"""Daily 06:00 PT briefing generator — 30-second executive scan edition.
+
+Renders a mobile-friendly Chinese modern-card HTML email (plus clean plain-text
+fallback) with 3-tier smart subject lines, Top-5 + 4 Core ETF noise filtering,
+Macro Tri-Factor SGOV Shield summary, monthly DCA routing, structural progress
+bars, and pending deferred decision reminders.
+"""
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import date, datetime
+from decimal import Decimal
 from html import escape
 
 from pydantic import BaseModel
 
 from investment_agent.config.constitution import InvestmentConstitution
+from investment_agent.decisions.journal import DecisionLog, DecisionState
 from investment_agent.diagnostics.formatter import format_diagnostics_markdown
 from investment_agent.diagnostics.models import DiagnosticsReport
 from investment_agent.models.domain import PortfolioSnapshot
-from investment_agent.pdi.models import PDIAction, PDIRunResult
+from investment_agent.pdi.models import PDIAction, PDIRecommendation, PDIRunResult
 from investment_agent.strategy import (
     DCARoutingPlan,
     RebalanceReport,
@@ -32,6 +40,136 @@ class BriefingDocument(BaseModel):
     html_body: str
 
 
+def _fmt_usd(val: Decimal | float | int | None) -> str:
+    if val is None:
+        return "N/A"
+    return f"${float(val):,.2f}"
+
+
+def _fmt_k(val: Decimal) -> str:
+    num = float(val)
+    if abs(num) >= 1000:
+        return f"${num / 1000.0:.1f}k"
+    return f"${num:,.0f}"
+
+
+def _select_core_symbols(
+    snapshot: PortfolioSnapshot,
+    constitution: InvestmentConstitution,
+) -> tuple[list[str], set[str]]:
+    """Return ordered (Top 5 holdings + Core ETFs) symbols and the Core ETF set."""
+    core_etfs: list[str] = ["VOO", "QQQM", "SCHD", "VXUS"]
+    if constitution.allocation_strategy is not None:
+        resolved = constitution.allocation_strategy.resolved_sleeves()
+        configured = [k.upper() for k, s in resolved.items() if s.dca_eligible]
+        if configured:
+            core_etfs = configured
+
+    top5 = [agg.symbol.upper() for agg in snapshot.aggregated_positions[:5]]
+    ordered: list[str] = []
+    seen: set[str] = set()
+    for sym in [*top5, *core_etfs]:
+        if sym not in seen:
+            seen.add(sym)
+            ordered.append(sym)
+    return ordered, set(core_etfs)
+
+
+def _action_badge_style(action: PDIAction) -> tuple[str, str]:
+    """Return (background_hex, text_hex) for a PDI action pill."""
+    if action == PDIAction.STRONG_BUY:
+        return "#DCFCE7", "#166534"
+    if action == PDIAction.ACCUMULATE:
+        return "#DBEAFE", "#1E40AF"
+    if action == PDIAction.TRIM:
+        return "#FEF3C7", "#92400E"
+    if action == PDIAction.EXIT_REVIEW:
+        return "#FEE2E2", "#991B1B"
+    return "#F1F5F9", "#334155"
+
+
+def _concise_rec_note(rec: PDIRecommendation) -> str:
+    if rec.conflict_resolution_note:
+        note = rec.conflict_resolution_note
+        if len(note) > 85:
+            return note[:82] + "..."
+        return note
+    if rec.margin_of_safety_pct is not None:
+        return f"安全边际 {rec.margin_of_safety_pct}%（Base ${rec.base_value}）"
+    if rec.evidence:
+        first = rec.evidence[0]
+        if "Valuation anchor not yet configured" in first:
+            return "未配估值锚点，常规持有"
+        return first[:82] + ("..." if len(first) > 85 else "")
+    return "常规持有"
+
+
+def _compute_staleness_warning(snapshot: PortfolioSnapshot) -> str | None:
+    """Warn gently if broker position basis date is > 2 calendar days behind snapshot.as_of."""
+    if not snapshot.broker_basis_dates:
+        return None
+    ref_day = snapshot.as_of.date()
+    stale_parts: list[str] = []
+    for broker, raw_dt in sorted(snapshot.broker_basis_dates.items()):
+        try:
+            basis_day = date.fromisoformat(str(raw_dt)[:10])
+        except ValueError:
+            continue
+        age_days = (ref_day - basis_day).days
+        if age_days > 2:
+            stale_parts.append(
+                f"{broker} 持仓基准日为 {basis_day.isoformat()}（已距今 {age_days} 天）"
+            )
+    if not stale_parts:
+        return None
+    return "持仓同步提示：" + "；".join(stale_parts) + "，如近期有买卖可运行 sync-robinhood 更新。"
+
+
+def _build_discipline_note(
+    shield_plan: ShieldDeploymentPlan | None,
+    pdi_result: PDIRunResult,
+) -> str:
+    if shield_plan is not None and shield_plan.is_actionable_deployment:
+        return (
+            "危机部署纪律：宏观三因子已触发护盾释放，按计划分批将 SGOV 资金切入低配 Core ETF，"
+            "切忌临场犹豫或追逐题材股。"
+        )
+    if shield_plan is not None:
+        m = shield_plan.macro_signals
+        dd = m.benchmark_drawdown_pct
+        vix = m.vix
+        if (dd is not None and dd <= Decimal("-8.0")) or (vix is not None and vix >= Decimal("22")):
+            return (
+                "高波动纪律提示：当前市场波动放大（VOO 接近观察线或 VIX 偏高），"
+                "请将价格波动与基本面变质区分开，严格遵守 P0–P4 优先级，不在情绪驱动下盲目调仓。"
+            )
+    if pdi_result.drawdown_review_triggered:
+        return "回撤复盘纪律：已触发组合回撤检查阈值，优先核验核心持仓护城河与现金底线。"
+    return "常态复利纪律：市场处于常规区间，保持低频操作，让月度 DCA 与时间复利自然工作。"
+
+
+def _render_progress_bar_html(
+    label: str,
+    actual_pct: Decimal,
+    target_pct: Decimal,
+    color: str,
+) -> str:
+    width = max(0.0, min(100.0, float(actual_pct)))
+    return (
+        '<tr>'
+        f'<td style="padding:5px 0;font-size:12px;color:#334155;width:110px;">{escape(label)}</td>'
+        '<td style="padding:5px 8px;">'
+        '<div style="background:#E2E8F0;border-radius:999px;height:8px;'
+        'width:100%;overflow:hidden;">'
+        f'<div style="background:{color};height:8px;width:{width:.1f}%;border-radius:999px;"></div>'
+        '</div></td>'
+        f'<td style="padding:5px 0;font-size:12px;color:#0F172A;text-align:right;'
+        f'white-space:nowrap;width:110px;"><strong>{actual_pct:.1f}%</strong> / '
+        f'<span style="color:#64748B;">{target_pct:.0f}%</span></td>'
+        '</tr>'
+    )
+
+
 def _render_shield_html(shield_plan: ShieldDeploymentPlan | None) -> str:
     if shield_plan is None:
         return ""
@@ -42,72 +180,292 @@ def _render_shield_html(shield_plan: ShieldDeploymentPlan | None) -> str:
     ecy = f"{m.ecy_pct}%" if m.ecy_pct is not None else "N/A"
     curve = f"{m.t10y2y_spread_pct}%" if m.t10y2y_spread_pct is not None else "N/A"
 
+    dd_color = "#0F172A"
+    if m.benchmark_drawdown_pct is not None:
+        if m.benchmark_drawdown_pct <= Decimal("-10.0"):
+            dd_color = "#B91C1C"
+        elif m.benchmark_drawdown_pct <= Decimal("-8.0"):
+            dd_color = "#B45309"
+
     if shield_plan.is_actionable_deployment:
-        border = "#b71c1c" if shield_plan.regime == ShieldRegime.DEPLOY_T2 else "#e65100"
-        bg = "#ffebee" if shield_plan.regime == ShieldRegime.DEPLOY_T2 else "#fff3e0"
+        accent = "#B91C1C" if shield_plan.regime == ShieldRegime.DEPLOY_T2 else "#C2410C"
+        bg = "#FEF2F2" if shield_plan.regime == ShieldRegime.DEPLOY_T2 else "#FFF7ED"
+        badge_text = f"SHIELD DEPLOY ALERT ({shield_plan.regime.value})"
         deploy_rows = "".join(
-            f"<li><strong>{escape(ln.symbol)}</strong>: ${escape(str(ln.allocated_usd))} "
-            f"(Actual {escape(str(ln.actual_pct))}% vs Target {escape(str(ln.target_pct))}%, "
-            f"{escape(ln.regime_note)})</li>"
+            f'<li style="margin:3px 0;"><strong>{escape(ln.symbol)}</strong>: '
+            f'<strong>{_fmt_usd(ln.allocated_usd)}</strong> '
+            f'<span style="color:#64748B;">(实际 {ln.actual_pct}% vs 目标 {ln.target_pct}%, '
+            f'{escape(ln.regime_note)})</span></li>'
             for ln in shield_plan.deployment_lines
         )
         triggers_html = "".join(
-            f"<li>{escape(c)}</li>" for c in shield_plan.triggered_conditions
+            f'<li style="margin:2px 0;">{escape(c)}</li>' for c in shield_plan.triggered_conditions
         )
-        return (
-            f'<div style="border-left:4px solid {border};background:{bg};padding:12px 14px;'
-            f'margin:12px 0;">'
-            f'<h3 style="margin:0 0 6px 0;color:{border};">'
-            f"SHIELD DEPLOY ALERT ({escape(shield_plan.regime.value)})</h3>"
-            f"<p><strong>{escape(shield_plan.headline)}</strong></p>"
-            f"<p>BAA10Y: <strong>{escape(baa)}</strong> | VIX: <strong>{escape(vix)}</strong> | "
-            f"{escape(m.benchmark_symbol)} DD: <strong>{escape(dd)}</strong> | "
-            f"ECY: <strong>{escape(ecy)}</strong> | T10Y2Y: {escape(curve)}</p>"
-            f"<ul>{triggers_html}</ul>"
-            f"<p><strong>Recommended SGOV Deployment "
-            f"(${escape(str(shield_plan.recommended_deploy_usd))} | RECOMMEND_ONLY):</strong></p>"
-            f"<ul>{deploy_rows}</ul>"
-            "</div>"
+        extra_block = (
+            f'<ul style="margin:8px 0 6px 18px;padding:0;font-size:12px;color:#334155;">'
+            f'{triggers_html}</ul>'
+            f'<p style="margin:8px 0 4px 0;font-size:13px;color:{accent};">'
+            f'<strong>建议 SGOV 危机部署 ({_fmt_usd(shield_plan.recommended_deploy_usd)} | '
+            f'RECOMMEND_ONLY)：</strong></p>'
+            f'<ul style="margin:4px 0 0 18px;padding:0;font-size:12px;color:#0F172A;">'
+            f'{deploy_rows}</ul>'
         )
+    else:
+        accent = "#1D4ED8"
+        bg = "#FFFFFF"
+        badge_text = shield_plan.regime.value
+        extra_block = ""
 
     return (
-        '<div style="border-left:4px solid #1565c0;background:#f5f9ff;padding:10px 12px;'
-        'margin:10px 0;">'
-        f'<h4 style="margin:0 0 4px 0;color:#1565c0;">'
-        f"Macro Tri-Factor Shield ({escape(shield_plan.regime.value)})</h4>"
-        f"<p style=\"margin:0 0 4px 0;\">{escape(shield_plan.headline)}</p>"
-        f"<p style=\"margin:0;font-size:0.92em;\">BAA10Y: <strong>{escape(baa)}</strong> | "
-        f"VIX: <strong>{escape(vix)}</strong> | {escape(m.benchmark_symbol)} DD: "
-        f"<strong>{escape(dd)}</strong> | ECY: <strong>{escape(ecy)}</strong> | "
-        f"T10Y2Y: {escape(curve)} | Shield: {escape(str(shield_plan.shield_actual_pct))}% "
-        f"(Target {escape(str(shield_plan.shield_target_pct))}%)</p>"
-        "</div>"
+        f'<div style="background:{bg};border:1px solid #E2E8F0;border-left:4px solid {accent};'
+        'border-radius:10px;padding:14px 16px;margin:12px 0;">'
+        '<table width="100%" cellpadding="0" cellspacing="0" border="0"><tr>'
+        '<td style="font-size:14px;font-weight:700;color:#0F172A;">🌡️ 宏观三因子护盾速览</td>'
+        f'<td align="right"><span style="background:{accent};color:#FFFFFF;font-size:11px;'
+        f'font-weight:600;padding:3px 8px;border-radius:999px;">{escape(badge_text)}</span></td>'
+        '</tr></table>'
+        f'<p style="margin:8px 0 10px 0;font-size:12px;color:#475569;line-height:1.5;">'
+        f'{escape(shield_plan.headline)}</p>'
+        '<table width="100%" cellpadding="6" cellspacing="0" border="0" '
+        'style="background:#F8FAFC;border-radius:8px;text-align:center;"><tr>'
+        f'<td style="font-size:11px;color:#64748B;">BAA10Y<br>'
+        f'<strong style="font-size:13px;color:#0F172A;">{escape(baa)}</strong></td>'
+        f'<td style="font-size:11px;color:#64748B;">^VIX<br>'
+        f'<strong style="font-size:13px;color:#0F172A;">{escape(vix)}</strong></td>'
+        f'<td style="font-size:11px;color:#64748B;">{escape(m.benchmark_symbol)} 回撤<br>'
+        f'<strong style="font-size:13px;color:{dd_color};">{escape(dd)}</strong></td>'
+        f'<td style="font-size:11px;color:#64748B;">ECY<br>'
+        f'<strong style="font-size:13px;color:#0F172A;">{escape(ecy)}</strong></td>'
+        f'<td style="font-size:11px;color:#64748B;">T10Y2Y<br>'
+        f'<strong style="font-size:13px;color:#0F172A;">{escape(curve)}</strong></td>'
+        '</tr></table>'
+        f'{extra_block}'
+        '</div>'
     )
 
 
-def _render_strategy_html(
+def _render_core_holdings_html(
+    snapshot: PortfolioSnapshot,
+    pdi_result: PDIRunResult,
+    rebalance: RebalanceReport | None,
+    core_symbols: list[str],
+    core_etfs: set[str],
+) -> str:
+    pos_by_sym = {agg.symbol.upper(): agg for agg in snapshot.aggregated_positions}
+    rec_by_sym = {rec.symbol.upper(): rec for rec in pdi_result.recommendations}
+
+    rows_html: list[str] = []
+    shown_symbols: set[str] = set()
+    for sym in core_symbols:
+        pos = pos_by_sym.get(sym)
+        rec = rec_by_sym.get(sym)
+        if pos is None and rec is None:
+            continue
+        shown_symbols.add(sym)
+        price_str = (
+            _fmt_usd(rec.current_price)
+            if rec is not None
+            else (_fmt_usd(pos.market_price) if pos is not None else "N/A")
+        )
+        weight_str = f"{pos.weight_pct:.2f}%" if pos is not None else "0.00%"
+        tag = ' <span style="color:#2563EB;font-size:10px;">CORE</span>' if sym in core_etfs else ""
+        if rec is not None:
+            bg, fg = _action_badge_style(rec.action)
+            badge = (
+                f'<span style="background:{bg};color:{fg};font-size:11px;font-weight:600;'
+                f'padding:2px 7px;border-radius:999px;white-space:nowrap;">'
+                f'{escape(rec.action.value)}</span>'
+            )
+            note = _concise_rec_note(rec)
+        else:
+            badge = (
+                '<span style="background:#F1F5F9;color:#475569;font-size:11px;'
+                'padding:2px 7px;border-radius:999px;">待建仓</span>'
+            )
+            note = "目标 Core ETF，优先通过月度 DCA 补足"
+
+        rows_html.append(
+            '<tr style="border-bottom:1px solid #F1F5F9;">'
+            f'<td style="padding:7px 4px;font-size:12px;font-weight:700;color:#0F172A;">'
+            f'{escape(sym)}{tag}</td>'
+            f'<td style="padding:7px 4px;font-size:12px;color:#334155;text-align:right;">'
+            f'{escape(price_str)}</td>'
+            f'<td style="padding:7px 4px;font-size:12px;color:#0F172A;text-align:right;'
+            f'font-weight:600;">{escape(weight_str)}</td>'
+            f'<td style="padding:7px 4px;text-align:center;">{badge}</td>'
+            f'<td style="padding:7px 4px;font-size:11px;color:#475569;">{escape(note)}</td>'
+            '</tr>'
+        )
+
+    # Summarize remaining holdings + prohibited holdings in one clean line
+    other_positions = [
+        agg for agg in snapshot.aggregated_positions if agg.symbol.upper() not in shown_symbols
+    ]
+    other_count = len(other_positions)
+    other_weight = sum((agg.weight_pct for agg in other_positions), Decimal("0.00"))
+    summary_parts: list[str] = []
+    if other_count > 0:
+        summary_parts.append(
+            f"其余 {other_count} 只中小持仓合计占 <strong>{other_weight:.2f}%</strong>"
+        )
+    if rebalance is not None and rebalance.prohibited_holdings:
+        proh_cnt = len(rebalance.prohibited_holdings)
+        proh_pct = f"{rebalance.prohibited_total_pct:.2f}%"
+        summary_parts.append(
+            f"其中 <strong>{proh_cnt} 只待清理禁止资产占 {proh_pct}</strong>"
+            "（建议结合税务逐步切换至 Core ETF）"
+        )
+    footer_html = (
+        f'<p style="margin:10px 0 0 0;padding:8px 10px;background:#F8FAFC;border-radius:6px;'
+        f'font-size:12px;color:#475569;">{"；".join(summary_parts)}。</p>'
+        if summary_parts
+        else ""
+    )
+
+    return (
+        '<div style="background:#FFFFFF;border:1px solid #E2E8F0;border-radius:10px;'
+        'padding:14px 16px;margin:12px 0;">'
+        '<div style="font-size:14px;font-weight:700;color:#0F172A;margin-bottom:8px;">'
+        '🎯 核心大仓位简表（Top 5 持仓 + 4 Core ETF）</div>'
+        '<table width="100%" cellpadding="0" cellspacing="0" border="0">'
+        '<thead><tr style="border-bottom:1px solid #E2E8F0;color:#64748B;font-size:11px;">'
+        '<th align="left" style="padding:5px 4px;">代码</th>'
+        '<th align="right" style="padding:5px 4px;">现价</th>'
+        '<th align="right" style="padding:5px 4px;">权重</th>'
+        '<th align="center" style="padding:5px 4px;">PDI 建议</th>'
+        '<th align="left" style="padding:5px 4px;">状态 / 备注</th>'
+        '</tr></thead>'
+        f'<tbody>{"".join(rows_html)}</tbody></table>'
+        f'{footer_html}'
+        '</div>'
+    )
+
+
+def _render_dca_and_progress_html(
     dca_plan: DCARoutingPlan | None,
     rebalance: RebalanceReport | None,
 ) -> str:
-    if dca_plan is None or rebalance is None:
+    if dca_plan is None and rebalance is None:
         return ""
-    dca_rows = "".join(
-        f"<li><strong>{escape(ln.symbol)}</strong>: ${escape(str(ln.allocated_usd))} "
-        f"(Actual {escape(str(ln.actual_pct))}% vs Target {escape(str(ln.target_pct))}%, "
-        f"{escape(ln.regime_note)})</li>"
-        for ln in dca_plan.lines
-    )
-    alerts = (
-        "<ul>" + "".join(f"<li>{escape(a)}</li>" for a in rebalance.action_items) + "</ul>"
-        if rebalance.action_items
-        else "<p>All sleeves within 5/25 tolerance bands.</p>"
-    )
+
+    dca_section = ""
+    if dca_plan is not None:
+        pills = "".join(
+            '<td style="background:#F8FAFC;border:1px solid #E2E8F0;border-radius:8px;'
+            'padding:8px 10px;text-align:center;">'
+            f'<div style="font-size:12px;font-weight:700;color:#0F172A;">{escape(ln.symbol)}</div>'
+            f'<div style="font-size:14px;font-weight:700;color:#2563EB;margin:2px 0;">'
+            f'{_fmt_usd(ln.allocated_usd)}</div>'
+            f'<div style="font-size:10px;color:#64748B;">{ln.regime_multiplier}x · '
+            f'实 {ln.actual_pct}% / 目 {ln.target_pct}%</div>'
+            '</td>'
+            for ln in dca_plan.lines
+        )
+        dca_section = (
+            f'<div style="font-size:12px;color:#475569;margin-bottom:8px;">'
+            f'本月定投预算 <strong>{_fmt_usd(dca_plan.total_amount_usd)}</strong>'
+            f'（预设：<code>{escape(dca_plan.active_preset)}</code>）</div>'
+            '<table width="100%" cellpadding="0" cellspacing="6" border="0">'
+            f'<tr>{pills}</tr></table>'
+        )
+
+    progress_section = ""
+    if rebalance is not None and rebalance.sleeves:
+        core_actual = sum(
+            (s.actual_pct for s in rebalance.sleeves if s.role == "core_etf"), Decimal("0")
+        )
+        core_target = sum(
+            (s.target_pct for s in rebalance.sleeves if s.role == "core_etf"), Decimal("0")
+        )
+        shield_actual = sum(
+            (s.actual_pct for s in rebalance.sleeves if s.role == "shield"), Decimal("0")
+        )
+        shield_target = sum(
+            (s.target_pct for s in rebalance.sleeves if s.role == "shield"), Decimal("0")
+        )
+        sat_actual = sum(
+            (s.actual_pct for s in rebalance.sleeves if s.role == "satellite"), Decimal("0")
+        )
+        sat_target = sum(
+            (s.target_pct for s in rebalance.sleeves if s.role == "satellite"), Decimal("0")
+        )
+        bars = "".join(
+            [
+                _render_progress_bar_html("Core ETF 核心", core_actual, core_target, "#2563EB"),
+                _render_progress_bar_html(
+                    "SGOV / 现金护盾", shield_actual, shield_target, "#10B981"
+                ),
+                _render_progress_bar_html("卫星个股", sat_actual, sat_target, "#F59E0B"),
+                _render_progress_bar_html(
+                    "禁止资产 (目标 0%)",
+                    rebalance.prohibited_total_pct,
+                    Decimal("0"),
+                    "#EF4444",
+                ),
+            ]
+        )
+        progress_section = (
+            '<div style="margin-top:12px;padding-top:10px;border-top:1px solid #F1F5F9;">'
+            '<div style="font-size:12px;font-weight:600;color:#334155;margin-bottom:4px;">'
+            '资产结构目标进度</div>'
+            f'<table width="100%" cellpadding="0" cellspacing="0" border="0">{bars}</table>'
+            '</div>'
+        )
+
     return (
-        f"<h3>Step A DCA Routing (${escape(str(dca_plan.total_amount_usd))} | "
-        f"Preset: {escape(dca_plan.active_preset)})</h3>"
-        f"<ul>{dca_rows}</ul>"
-        f"<h4>5/25 Rebalance &amp; Guardrail Check</h4>"
-        f"{alerts}"
+        '<div style="background:#FFFFFF;border:1px solid #E2E8F0;border-radius:10px;'
+        'padding:14px 16px;margin:12px 0;">'
+        '<div style="font-size:14px;font-weight:700;color:#0F172A;margin-bottom:6px;">'
+        '💰 月度 DCA 路由与结构进度</div>'
+        f'{dca_section}'
+        f'{progress_section}'
+        '</div>'
+    )
+
+
+def _render_reminders_and_discipline_html(
+    deferred_decisions: list[DecisionLog],
+    discipline_note: str,
+    ips_warnings: list[str],
+) -> str:
+    items_html = ""
+    unique_deferred: list[DecisionLog] = []
+    seen_keys: set[tuple[str, str]] = set()
+    for d in deferred_decisions:
+        key = (d.symbol.upper(), (d.reminder_condition or "").strip())
+        if key not in seen_keys:
+            seen_keys.add(key)
+            unique_deferred.append(d)
+    if unique_deferred:
+        li = "".join(
+            f'<li style="margin:3px 0;"><strong>{escape(d.symbol)}</strong>：'
+            f'{escape(d.reminder_condition or "待复评")}</li>'
+            for d in unique_deferred[:5]
+        )
+        items_html = (
+            '<div style="margin-bottom:8px;">'
+            '<div style="font-size:12px;font-weight:600;color:#334155;">待复评决策提醒：</div>'
+            f'<ul style="margin:4px 0 0 18px;padding:0;font-size:12px;color:#475569;">{li}</ul>'
+            '</div>'
+        )
+    ips_html = ""
+    if ips_warnings:
+        warn_text = "；".join(ips_warnings)
+        ips_html = (
+            f'<p style="margin:0 0 8px 0;font-size:12px;color:#92400E;">'
+            f'<strong>存量 IPS 提示：</strong>{escape(warn_text)}</p>'
+        )
+
+    return (
+        '<div style="background:#FFFFFF;border:1px solid #E2E8F0;border-radius:10px;'
+        'padding:14px 16px;margin:12px 0;">'
+        '<div style="font-size:14px;font-weight:700;color:#0F172A;margin-bottom:6px;">'
+        '🧭 决策待办与纪律提醒</div>'
+        f'{items_html}'
+        f'{ips_html}'
+        f'<p style="margin:0;font-size:12px;color:#475569;line-height:1.5;">'
+        f'{escape(discipline_note)}</p>'
+        '</div>'
     )
 
 
@@ -120,8 +478,11 @@ def generate_daily_briefing(
     dca_plan: DCARoutingPlan | None = None,
     rebalance_report: RebalanceReport | None = None,
     shield_plan: ShieldDeploymentPlan | None = None,
+    previous_nlv: Decimal | None = None,
+    previous_as_of: datetime | None = None,
+    deferred_decisions: list[DecisionLog] | None = None,
 ) -> BriefingDocument:
-    """Render a low-friction daily briefing following PRD §3.2, §7.1 & Scheme 5+3."""
+    """Render a 30-second Chinese executive daily briefing with smart 3-tier escalation."""
     date_label = snapshot.as_of.date().isoformat()
     active_brokers = ", ".join(constitution.confirmed_baseline.active_brokers)
     basis_str = ", ".join(
@@ -132,23 +493,39 @@ def generate_daily_briefing(
         if shield_plan is not None
         else (dca_plan.shield_plan if dca_plan is not None else None)
     )
+    pending_deferred = [
+        d
+        for d in (deferred_decisions or [])
+        if d.decision_state == DecisionState.DEFERRED_WITH_REMINDER
+    ]
 
+    # --- Tier 0: P0 Data Quality Blocked ---
     if pdi_result.blocked_by_dq:
-        subject = f"[ACTION BLOCKED - P0 Data Quality] Portfolio Briefing ({date_label})"
+        subject = f"🛑 [P0 阻断] 投资晨报 ({date_label}) · 数据质量拦截"
         reasons = "\n".join(f"- {r}" for r in pdi_result.dq_block_reasons)
         text_body = (
-            f"Personal Investment Agent — Daily Briefing ({date_label})\n"
-            f"Active Brokers: {active_brokers} | Portfolio Basis Dates: {basis_str}\n\n"
+            f"Personal Investment Agent — 每日晨报 ({date_label})\n"
+            f"Active Brokers: {active_brokers} | Basis Dates: {basis_str}\n\n"
             "P0 DATA QUALITY GATE BLOCKED FORMAL RECOMMENDATIONS:\n"
             f"{reasons}\n\n"
-            "Please re-export broker CSVs or refresh market prices before acting."
+            "请先重新同步券商持仓或刷新行情后再做操作决策。"
         )
-        html_reasons = "".join(f"<li>{escape(r)}</li>" for r in pdi_result.dq_block_reasons)
+        html_reasons = "".join(
+            f'<li style="margin:4px 0;">{escape(r)}</li>' for r in pdi_result.dq_block_reasons
+        )
         html_body = (
-            f"<h2>Portfolio Briefing ({escape(date_label)}) — P0 Data Quality Blocked</h2>"
-            f"<p><strong>Active Brokers:</strong> {escape(active_brokers)} | "
-            f"<strong>Basis Dates:</strong> {escape(basis_str)}</p>"
-            f"<ul>{html_reasons}</ul>"
+            '<div style="font-family:-apple-system,BlinkMacSystemFont,Segoe UI,Roboto,sans-serif;'
+            'background:#F8FAFC;padding:20px;color:#0F172A;">'
+            '<div style="max-width:640px;margin:0 auto;background:#FEF2F2;'
+            'border:1px solid #FECACA;border-left:4px solid #DC2626;border-radius:10px;'
+            'padding:18px 20px;">'
+            f'<h2 style="margin:0 0 8px 0;font-size:16px;color:#991B1B;">'
+            f'🛑 P0 数据质量门禁阻断（{escape(date_label)}）</h2>'
+            f'<p style="margin:0 0 10px 0;font-size:12px;color:#475569;">'
+            f'活跃券商：{escape(active_brokers)} | 基准日：{escape(basis_str)}</p>'
+            f'<ul style="margin:0;padding-left:18px;font-size:13px;color:#7F1D1D;">'
+            f'{html_reasons}</ul>'
+            '</div></div>'
         )
         return BriefingDocument(
             as_of=snapshot.as_of,
@@ -158,149 +535,207 @@ def generate_daily_briefing(
             html_body=html_body,
         )
 
-    actionable = [
+    # --- Compute core focus symbols, NLV delta, and smart escalation ---
+    core_symbols, core_etfs = _select_core_symbols(snapshot, constitution)
+    core_set = set(core_symbols)
+
+    core_strong_buys = [
         rec
         for rec in pdi_result.recommendations
-        if rec.action in {PDIAction.STRONG_BUY, PDIAction.TRIM, PDIAction.EXIT_REVIEW}
-        or rec.conflict_resolution_note
+        if rec.symbol.upper() in core_set and rec.action == PDIAction.STRONG_BUY
     ]
     shield_triggered = bool(effective_shield and effective_shield.is_actionable_deployment)
-    is_no_action = (
-        not actionable
-        and not pdi_result.ips_warnings
-        and not pdi_result.drawdown_review_triggered
-        and not shield_triggered
+    urgent_attention = bool(core_strong_buys or pdi_result.drawdown_review_triggered)
+    is_no_action = not shield_triggered and not urgent_attention
+
+    # NLV delta vs previous snapshot
+    delta_usd: Decimal | None = None
+    delta_pct: Decimal | None = None
+    delta_subject_str = ""
+    delta_badge_html = ""
+    if previous_nlv is not None and previous_nlv > Decimal("0"):
+        delta_usd = (snapshot.net_liquidation_value - previous_nlv).quantize(Decimal("0.01"))
+        delta_pct = ((delta_usd / previous_nlv) * Decimal("100")).quantize(Decimal("0.01"))
+        sign = "+" if delta_usd >= 0 else ""
+        delta_subject_str = f" ({sign}{delta_pct:.1f}%)"
+        delta_color = "#166534" if delta_usd >= 0 else "#B91C1C"
+        prev_label = previous_as_of.date().isoformat() if previous_as_of else "上期"
+        delta_badge_html = (
+            f'<div style="font-size:11px;color:{delta_color};margin-top:2px;">'
+            f'较 {escape(prev_label)} {sign}{_fmt_usd(delta_usd)} ({sign}{delta_pct:.2f}%)</div>'
+        )
+
+    nlv_k = _fmt_k(snapshot.net_liquidation_value)
+    voo_dd_str = ""
+    if (
+        effective_shield is not None
+        and effective_shield.macro_signals.benchmark_drawdown_pct is not None
+    ):
+        bm = effective_shield.macro_signals.benchmark_symbol
+        voo_dd_str = f" · {bm}回撤 {effective_shield.macro_signals.benchmark_drawdown_pct:.1f}%"
+
+    # 3-Tier Smart Subject Line
+    if shield_triggered and effective_shield is not None:
+        tier_tag = "T2" if effective_shield.regime == ShieldRegime.DEPLOY_T2 else "T1"
+        subject = (
+            f"🔥 [护盾部署 {tier_tag}] 投资晨报 · 建议部署 "
+            f"{_fmt_usd(effective_shield.recommended_deploy_usd)} · NLV {nlv_k}"
+        )
+        banner_bg, banner_border, banner_fg = "#FEF2F2", "#DC2626", "#991B1B"
+        banner_title = f"🔥 护盾危机部署触发（{tier_tag}）— 建议人工复核执行"
+        banner_sub = effective_shield.headline
+    elif urgent_attention:
+        reasons_short: list[str] = []
+        if core_strong_buys:
+            syms = "/".join(r.symbol for r in core_strong_buys)
+            reasons_short.append(f"{syms} Strong Buy")
+        if pdi_result.drawdown_review_triggered:
+            reasons_short.append("回撤复盘触发")
+        reason_str = " · ".join(reasons_short)
+        subject = f"⚡ [今日需关注] NLV {nlv_k}{delta_subject_str} · {reason_str}"
+        banner_bg, banner_border, banner_fg = "#FFFBEB", "#D97706", "#92400E"
+        banner_title = f"⚡ 今日需关注：{reason_str}"
+        banner_sub = "核心标的触发高优先级信号，请结合下方简表与 5 问挑战决策。"
+    else:
+        dca_amt = constitution.get_parameter_decimal("dca_amount_usd")
+        dca_freq = constitution.parameters["dca_frequency"].value
+        subject = f"✅ [常规巡检] NLV {nlv_k}{delta_subject_str}{voo_dd_str} · 护盾正常"
+        banner_bg, banner_border, banner_fg = "#F0FDF4", "#16A34A", "#166534"
+        banner_title = "✅ 今日无需操作 — 组合健康，维持既定定投纪律"
+        banner_sub = f"No Action Required · 维持既定 DCA 计划 (${dca_amt}/{dca_freq})。"
+
+    staleness_warning = _compute_staleness_warning(snapshot)
+    discipline_note = _build_discipline_note(effective_shield, pdi_result)
+
+    # --- Build HTML Body ---
+    staleness_html = (
+        f'<div style="margin-top:8px;padding:7px 10px;background:#FFFBEB;'
+        f'border:1px solid #FDE68A;border-radius:6px;font-size:11px;color:#92400E;">'
+        f'⏰ {escape(staleness_warning)}</div>'
+        if staleness_warning
+        else ""
     )
+
+    top_card_html = (
+        '<div style="background:#FFFFFF;border:1px solid #E2E8F0;border-radius:10px;'
+        'padding:16px;margin-bottom:12px;">'
+        '<table width="100%" cellpadding="0" cellspacing="0" border="0"><tr>'
+        '<td style="font-size:16px;font-weight:700;color:#0F172A;">'
+        f'📊 投资晨报 · {escape(date_label)}</td>'
+        '<td align="right"><span style="background:#0F172A;color:#FFFFFF;font-size:10px;'
+        'font-weight:600;padding:3px 8px;border-radius:999px;">'
+        f'{escape(constitution.execution_mode)}</span></td>'
+        '</tr></table>'
+        f'<div style="margin:10px 0 12px 0;padding:10px 12px;background:{banner_bg};'
+        f'border-left:4px solid {banner_border};border-radius:6px;">'
+        f'<div style="font-size:13px;font-weight:700;color:{banner_fg};">'
+        f'{escape(banner_title)}</div>'
+        f'<div style="font-size:12px;color:#334155;margin-top:3px;">{escape(banner_sub)}</div>'
+        '</div>'
+        '<table width="100%" cellpadding="8" cellspacing="0" border="0" '
+        'style="background:#F8FAFC;border-radius:8px;text-align:center;"><tr>'
+        f'<td style="width:34%;"><div style="font-size:11px;color:#64748B;">总净值 (NLV)</div>'
+        f'<div style="font-size:16px;font-weight:700;color:#0F172A;">'
+        f'{_fmt_usd(snapshot.net_liquidation_value)}</div>{delta_badge_html}</td>'
+        f'<td style="width:33%;"><div style="font-size:11px;color:#64748B;">持仓市值</div>'
+        f'<div style="font-size:16px;font-weight:700;color:#0F172A;">'
+        f'{_fmt_usd(snapshot.invested_value)}</div></td>'
+        f'<td style="width:33%;"><div style="font-size:11px;color:#64748B;">现金 / SGOV</div>'
+        f'<div style="font-size:16px;font-weight:700;color:#0F172A;">'
+        f'{_fmt_usd(snapshot.total_cash)}</div></td>'
+        '</tr></table>'
+        f'<div style="margin-top:8px;font-size:11px;color:#64748B;">'
+        f'P0 数据质量：<strong>{escape(snapshot.dq_report.status.value.upper())}</strong> | '
+        f'活跃券商：{escape(active_brokers)} | 基准日：{escape(basis_str or "N/A")}</div>'
+        f'{staleness_html}'
+        '</div>'
+    )
+
+    shield_html = _render_shield_html(effective_shield)
+    core_html = _render_core_holdings_html(
+        snapshot, pdi_result, rebalance_report, core_symbols, core_etfs
+    )
+    dca_html = _render_dca_and_progress_html(dca_plan, rebalance_report)
+    reminders_html = _render_reminders_and_discipline_html(
+        pending_deferred, discipline_note, pdi_result.ips_warnings
+    )
+
+    html_body = (
+        '<!DOCTYPE html><html lang="zh-CN"><head><meta charset="UTF-8">'
+        '<meta name="viewport" content="width=device-width,initial-scale=1.0"></head>'
+        '<body style="margin:0;padding:16px;background:#F1F5F9;'
+        'font-family:-apple-system,BlinkMacSystemFont,Segoe UI,Roboto,Helvetica,Arial,sans-serif;'
+        'color:#0F172A;">'
+        '<div style="max-width:640px;margin:0 auto;">'
+        f'{top_card_html}'
+        f'{shield_html}'
+        f'{core_html}'
+        f'{dca_html}'
+        f'{reminders_html}'
+        '<div style="text-align:center;font-size:11px;color:#94A3B8;margin-top:14px;">'
+        'Personal Investment Agent · RECOMMEND_ONLY（不自动下单，所有操作需人工复核）'
+        '</div></div></body></html>'
+    )
+
+    # --- Build Clean Plain-Text Fallback ---
+    dca_amt = constitution.get_parameter_decimal("dca_amount_usd")
+    dca_freq = constitution.parameters["dca_frequency"].value
+    text_lines = [
+        f"Personal Investment Agent — 投资晨报 ({date_label})",
+        f"Execution Mode: {constitution.execution_mode} (Recommend Only)",
+        f"状态：{banner_title}",
+    ]
+    if is_no_action:
+        text_lines.append(
+            f"No Action Required — 组合健康，维持既定 DCA 计划 (${dca_amt}/{dca_freq})."
+        )
+    text_lines.extend(
+        [
+            f"NLV: {_fmt_usd(snapshot.net_liquidation_value)}{delta_subject_str} | "
+            f"持仓: {_fmt_usd(snapshot.invested_value)} | 现金: {_fmt_usd(snapshot.total_cash)}",
+            f"Active Brokers: {active_brokers} | Basis Dates: {basis_str} | "
+            f"Data Quality: {snapshot.dq_report.status.value}",
+        ]
+    )
+    if staleness_warning:
+        text_lines.append(f"提示：{staleness_warning}")
+
+    # Core holdings text summary
+    pos_by_sym = {agg.symbol.upper(): agg for agg in snapshot.aggregated_positions}
+    rec_by_sym = {rec.symbol.upper(): rec for rec in pdi_result.recommendations}
+    text_lines.append("")
+    text_lines.append("核心大仓位（Top 5 + 4 Core ETF）：")
+    for sym in core_symbols:
+        pos = pos_by_sym.get(sym)
+        rec = rec_by_sym.get(sym)
+        if pos is None and rec is None:
+            continue
+        act = rec.action.value if rec is not None else "待建仓"
+        wt = f"{pos.weight_pct:.2f}%" if pos is not None else "0.00%"
+        px = _fmt_usd(rec.current_price if rec is not None else pos.market_price if pos else None)
+        note = _concise_rec_note(rec) if rec is not None else "目标 Core ETF"
+        text_lines.append(f"- {sym}: {act} | 现价 {px} | 权重 {wt} | {note}")
+
+    if pending_deferred:
+        text_lines.append("")
+        text_lines.append("待复评决策提醒：")
+        for d in pending_deferred[:5]:
+            text_lines.append(f"- {d.symbol}: {d.reminder_condition}")
+
+    text_lines.append("")
+    text_lines.append(f"纪律提醒：{discipline_note}")
 
     strategy_block = (
         f"\n\n{format_strategy_markdown(dca_plan, rebalance_report, shield_plan=effective_shield)}"
         if (dca_plan is not None and rebalance_report is not None)
         else (f"\n\n{format_shield_markdown(effective_shield)}" if effective_shield else "")
     )
-    shield_html = _render_shield_html(effective_shield)
-    strategy_html = _render_strategy_html(dca_plan, rebalance_report)
+    diag_block = f"\n\n{format_diagnostics_markdown(diagnostics)}" if diagnostics else ""
+    text_body = "\n".join(text_lines) + strategy_block + diag_block
 
-    if is_no_action:
-        dca_amt = constitution.get_parameter_decimal("dca_amount_usd")
-        dca_freq = constitution.parameters["dca_frequency"].value
-        subject = f"[No Action Required] Portfolio Healthy — {date_label}"
-        diag_block = f"\n\n{format_diagnostics_markdown(diagnostics)}" if diagnostics else ""
-        text_body = (
-            f"No Action Required — 组合健康，维持既定 DCA 计划 (${dca_amt}/{dca_freq}).\n"
-            f"Net Liquidation Value: ${snapshot.net_liquidation_value} | "
-            f"Cash: ${snapshot.total_cash}\n"
-            f"Active Brokers: {active_brokers} | Basis Dates: {basis_str} | "
-            f"Data Quality: {snapshot.dq_report.status.value}"
-            f"{strategy_block}"
-            f"{diag_block}"
-        )
-        diag_html = (
-            "<h3>Watchlist &amp; Holdings Diagnostics</h3><ul>"
-            + "".join(f"<li>{escape(d.summary)}</li>" for d in diagnostics.diagnostics)
-            + "</ul>"
-            if diagnostics
-            else ""
-        )
-        html_body = (
-            f"<p><strong>No Action Required</strong> — 组合健康，维持既定 DCA 计划 "
-            f"(${escape(str(dca_amt))}/{escape(str(dca_freq))}).</p>"
-            f"<p>NLV: <strong>${escape(str(snapshot.net_liquidation_value))}</strong> | "
-            f"Cash: ${escape(str(snapshot.total_cash))} | "
-            f"Basis: {escape(basis_str)}</p>"
-            f"{shield_html}"
-            f"{strategy_html}"
-            f"{diag_html}"
-        )
-        return BriefingDocument(
-            as_of=snapshot.as_of,
-            is_no_action=True,
-            subject=subject,
-            text_body=text_body,
-            html_body=html_body,
-        )
-
-    if shield_triggered and effective_shield is not None:
-        tier_tag = "T2" if effective_shield.regime == ShieldRegime.DEPLOY_T2 else "T1"
-        subject = f"[SHIELD DEPLOY {tier_tag}] Portfolio Briefing — {date_label}"
-    else:
-        subject = f"[Decision Card] Portfolio Briefing — {date_label}"
-    lines = [
-        f"Personal Investment Agent — Daily Briefing ({date_label})",
-        f"Execution Mode: {constitution.execution_mode} (Recommend Only)",
-        f"Active Brokers: {active_brokers} | Basis Dates: {basis_str}",
-        f"Net Liquidation Value: ${snapshot.net_liquidation_value} | Cash: ${snapshot.total_cash}",
-        "",
-    ]
-    if shield_triggered and effective_shield is not None:
-        lines.append(f"*** {effective_shield.headline} ***")
-        lines.append("")
-    if pdi_result.ips_warnings:
-        lines.append("IPS & Risk Alerts:")
-        lines.extend(f"- {w}" for w in pdi_result.ips_warnings)
-        lines.append("")
-
-    lines.append("Decision Cards:")
-    html_cards: list[str] = []
-    for rec in pdi_result.recommendations:
-        card_lines = [
-            f"* {rec.symbol}: {rec.action.value} [{rec.resolution_priority.value}] "
-            f"(Price=${rec.current_price}, Weight={rec.portfolio_weight_pct}%, "
-            f"MoS={rec.margin_of_safety_pct}%)",
-            f"  Anchors: Bear=${rec.bear_value} / Base=${rec.base_value} / Bull=${rec.bull_value}",
-            f"  Fundamentals: {rec.fundamentals_status.value} | Sentiment: {rec.sentiment.value} | "
-            f"Confidence: {rec.confidence.value}",
-        ]
-        if rec.conflict_resolution_note:
-            card_lines.append(f"  Conflict Resolution: {rec.conflict_resolution_note}")
-        card_lines.append("  Evidence: " + "; ".join(rec.evidence))
-        card_lines.append("  Risks: " + "; ".join(rec.core_risks))
-        card_lines.append(f"  Re-eval Trigger: {rec.re_eval_trigger}")
-        card_lines.append(
-            "  Respond: [executed_and_recorded] | [deferred_with_reminder] | [rejected_with_reason]"
-        )
-        lines.extend(card_lines)
-        lines.append("")
-
-        html_cards.append(
-            "<li>"
-            f"<strong>{escape(rec.symbol)}: {escape(rec.action.value)}</strong> "
-            f"[{escape(rec.resolution_priority.value)}] — Price ${escape(str(rec.current_price))}, "
-            f"Weight {escape(str(rec.portfolio_weight_pct))}%"
-            + (
-                f"<br/><em>{escape(rec.conflict_resolution_note)}</em>"
-                if rec.conflict_resolution_note
-                else ""
-            )
-            + "</li>"
-        )
-
-    if strategy_block:
-        lines.append(strategy_block.strip())
-        lines.append("")
-    if diagnostics:
-        lines.append(format_diagnostics_markdown(diagnostics))
-
-    text_body = "\n".join(lines).strip()
-    diag_html = (
-        "<h3>Watchlist &amp; Holdings Diagnostics</h3><ul>"
-        + "".join(f"<li>{escape(d.summary)}</li>" for d in diagnostics.diagnostics)
-        + "</ul>"
-        if diagnostics
-        else ""
-    )
-    html_body = (
-        f"<h2>Portfolio Briefing ({escape(date_label)})</h2>"
-        f"<p><strong>NLV:</strong> ${escape(str(snapshot.net_liquidation_value))} | "
-        f"<strong>Cash:</strong> ${escape(str(snapshot.total_cash))} | "
-        f"<strong>Basis:</strong> {escape(basis_str)}</p>"
-        f"{shield_html}"
-        f"{strategy_html}"
-        f"<ul>{''.join(html_cards)}</ul>"
-        f"{diag_html}"
-    )
     return BriefingDocument(
         as_of=snapshot.as_of,
-        is_no_action=False,
+        is_no_action=is_no_action,
         subject=subject,
         text_body=text_body,
         html_body=html_body,

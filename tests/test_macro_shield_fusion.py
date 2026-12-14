@@ -307,7 +307,7 @@ def test_daily_briefing_escalates_on_t1_shield_deploy() -> None:
         snap, pdi, constitution, dca_plan=dca_calm, rebalance_report=reb
     )
     assert doc_calm.is_no_action is True
-    assert "No Action Required" in doc_calm.subject
+    assert "[常规巡检]" in doc_calm.subject
     assert "NORMAL_HOLD" in doc_calm.html_body
     assert "宏观三因子安全垫看板" in doc_calm.text_body
 
@@ -324,7 +324,7 @@ def test_daily_briefing_escalates_on_t1_shield_deploy() -> None:
         snap, pdi, constitution, dca_plan=dca_stress, rebalance_report=reb
     )
     assert doc_alert.is_no_action is False
-    assert "[SHIELD DEPLOY T1]" in doc_alert.subject
+    assert "[护盾部署 T1]" in doc_alert.subject
     assert "SHIELD DEPLOY ALERT (DEPLOY_T1)" in doc_alert.html_body
     assert "RECOMMEND_ONLY" in doc_alert.text_body
     md = format_strategy_markdown(dca_stress, reb)

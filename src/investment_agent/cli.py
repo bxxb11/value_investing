@@ -598,6 +598,43 @@ def _cmd_daily_briefing(
     if active_repo is not None and snapshot_id is not None and pdi_result.recommendations:
         active_repo.save_recommendations(snapshot_id, pdi_result.recommendations)
 
+    previous_nlv: Decimal | None = None
+    previous_as_of: datetime | None = None
+    deferred_decisions: list[DecisionLog] = []
+
+    if active_repo is not None:
+        import contextlib
+
+        with contextlib.suppress(Exception):
+            hist_rows = active_repo.list_snapshot_history(limit=10, passed_only=False)
+            for row in reversed(hist_rows):
+                row_id = row.get("id")
+                row_as_of_raw = row.get("as_of")
+                if snapshot_id is not None and row_id == snapshot_id:
+                    continue
+                if row_as_of_raw and str(row_as_of_raw)[:10] == snapshot.as_of.date().isoformat():
+                    continue
+                previous_nlv = Decimal(str(row["net_liquidation_value"]))
+                if row_as_of_raw:
+                    previous_as_of = datetime.fromisoformat(
+                        str(row_as_of_raw).replace("Z", "+00:00")
+                    )
+                break
+        with contextlib.suppress(Exception):
+            deferred_decisions = [
+                d
+                for d in active_repo.list_decision_logs(limit=20)
+                if d.decision_state == DecisionState.DEFERRED_WITH_REMINDER
+            ]
+
+    if not deferred_decisions:
+        local_journal = JsonlDecisionJournal()
+        deferred_decisions = [
+            d
+            for d in reversed(local_journal.list_all())
+            if d.decision_state == DecisionState.DEFERRED_WITH_REMINDER
+        ][:5]
+
     briefing = generate_daily_briefing(
         snapshot,
         pdi_result,
@@ -605,6 +642,9 @@ def _cmd_daily_briefing(
         diagnostics=diagnostics,
         dca_plan=dca_plan,
         rebalance_report=rebalance_report,
+        previous_nlv=previous_nlv,
+        previous_as_of=previous_as_of,
+        deferred_decisions=deferred_decisions,
     )
 
     email_sent = send_briefing_email(briefing, EmailConfig.from_env(), dry_run=dry_run)

@@ -141,3 +141,33 @@ def test_no_action_briefing_vs_decision_card_and_email_send() -> None:
     with patch("smtplib.SMTP", return_value=mock_smtp):
         assert send_briefing_email(doc_card, cfg, dry_run=False) is True
         mock_smtp.__enter__.return_value.send_message.assert_called_once()
+
+
+def test_daily_briefing_noise_filtering_delta_and_reminders() -> None:
+    constitution = load_constitution("config/investment_constitution.yaml")
+    snap = _healthy_snapshot(voo_price=Decimal("530"))
+    snap.broker_basis_dates = {"robinhood": "2026-11-20"}
+
+    pdi_calm = evaluate_portfolio_decisions(snap, constitution)
+    deferred = [
+        DecisionLog(
+            symbol="QQQM",
+            decision_state=DecisionState.DEFERRED_WITH_REMINDER,
+            reminder_condition="Wait for 5% pullback",
+        )
+    ]
+    doc = generate_daily_briefing(
+        snap,
+        pdi_calm,
+        constitution,
+        previous_nlv=Decimal("60000"),
+        previous_as_of=datetime(2026, 11, 26, 16, 0, tzinfo=UTC),
+        deferred_decisions=deferred,
+    )
+    assert doc.is_no_action is True
+    assert "[常规巡检]" in doc.subject
+    assert "+5.0%" in doc.subject
+    assert "Wait for 5% pullback" in doc.html_body
+    assert "持仓同步提示" in doc.html_body
+    assert "核心大仓位简表" in doc.html_body
+
