@@ -25,8 +25,11 @@ class SupabaseConfig(BaseModel):
     @classmethod
     def from_env(cls) -> SupabaseConfig:
         """Read Supabase settings from environment without hardcoding secrets."""
+        raw_url = (os.environ.get("SUPABASE_URL") or "").strip()
+        if raw_url and "://" not in raw_url and "." not in raw_url:
+            raw_url = f"https://{raw_url}.supabase.co"
         return cls(
-            url=os.environ.get("SUPABASE_URL"),
+            url=raw_url or None,
             service_role_key=os.environ.get("SUPABASE_SERVICE_ROLE_KEY"),
             db_url=os.environ.get("SUPABASE_DB_URL"),
         )

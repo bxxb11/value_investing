@@ -118,3 +118,28 @@ class DecisionListResponse(BaseModel):
 
     source: str
     entries: list[DecisionLog] = Field(default_factory=list)
+
+
+class RobinhoodSyncRequest(BaseModel):
+    """Request body for triggering a read-only Robinhood portfolio sync."""
+
+    live_prices: bool = True
+    save_supabase: bool | None = None
+
+
+class RobinhoodSyncResponse(BaseModel):
+    """Summary returned after syncing read-only Robinhood holdings and cash."""
+
+    source: str
+    as_of: datetime
+    accounts: list[str] = Field(default_factory=list)
+    net_liquidation_value: Decimal
+    invested_value: Decimal
+    total_cash: Decimal
+    positions_count: int
+    transactions_parsed: int
+    transactions_inserted: int
+    dq_status: DataQualityStatus
+    saved_to_supabase: bool
+    snapshot_id: int | None = None
+

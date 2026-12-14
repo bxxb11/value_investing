@@ -137,3 +137,18 @@ class InvestmentApiClient:
 
     def create_decision(self, payload: dict[str, Any]) -> dict[str, Any]:
         return self._request("POST", "/api/v1/decisions", json_body=payload)
+
+    def sync_robinhood(
+        self,
+        *,
+        live_prices: bool = True,
+        save_supabase: bool | None = True,
+    ) -> dict[str, Any]:
+        return self._request(
+            "POST",
+            "/api/v1/sync/robinhood",
+            json_body={
+                "live_prices": live_prices,
+                "save_supabase": save_supabase,
+            },
+        )

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime
 from decimal import Decimal
@@ -30,6 +31,8 @@ from investment_agent.api.schemas import (
     PortfolioAnalyticsSummary,
     PortfolioOverviewResponse,
     PreTradeChallengeRequest,
+    RobinhoodSyncRequest,
+    RobinhoodSyncResponse,
     SnapshotHistoryPoint,
 )
 from investment_agent.config.constitution import InvestmentConstitution, load_constitution
@@ -54,13 +57,16 @@ from investment_agent.ingestion.fidelity import (
     parse_fidelity_positions_csv,
     parse_fidelity_transactions_csv,
 )
+from investment_agent.ingestion.robin_stocks_client import fetch_robin_stocks_bundle
 from investment_agent.ingestion.robinhood import (
     parse_robinhood_positions_csv,
     parse_robinhood_transactions_csv,
 )
+from investment_agent.ingestion.robinhood_live import normalize_robinhood_payload
 from investment_agent.ingestion.transfers import detect_internal_transfers
 from investment_agent.models.domain import (
     Account,
+    AccountType,
     CashBalance,
     DataQualityStatus,
     MarketPrice,
@@ -153,12 +159,14 @@ class InvestmentApiService:
         market_provider: MarketDataProvider | None = None,
         macro_provider: MacroSignalsProvider | None = None,
         diagnostics_provider: DiagnosticsDataProvider | None = None,
+        robinhood_fetcher: Callable[[], dict[str, Any]] | None = None,
     ) -> None:
         self.settings = settings or ApiSettings()
         self._injected_repo = repo
         self._market_provider = market_provider
         self._macro_provider = macro_provider
         self._diagnostics_provider = diagnostics_provider
+        self._robinhood_fetcher = robinhood_fetcher
 
     def _get_repo(self) -> SupabasePortfolioRepository | None:
         if self._injected_repo is not None:
@@ -596,3 +604,92 @@ class InvestmentApiService:
             persisted_to.append("supabase")
 
         return DecisionCreateResponse(entry=entry, persisted_to=persisted_to)
+
+    def sync_robinhood(self, request: RobinhoodSyncRequest) -> RobinhoodSyncResponse:
+        constitution = self._load_constitution()
+        param = constitution.parameters.get("account_tax_types")
+        account_types: dict[str, AccountType] = {}
+        if param is not None and isinstance(param.value, dict):
+            for key, val in param.value.items():
+                try:
+                    account_types[str(key)] = AccountType(str(val))
+                except ValueError:
+                    account_types[str(key)] = AccountType.UNKNOWN
+
+        fetcher = self._robinhood_fetcher or fetch_robin_stocks_bundle
+        raw_payload = fetcher()
+        sync_source = "robin_stocks:readonly"
+        snapshot_ts = datetime.now(UTC)
+        ref_date = snapshot_ts.date()
+
+        accounts, positions, cash_balances, raw_txs = normalize_robinhood_payload(
+            raw_payload,
+            as_of=snapshot_ts,
+            source=sync_source,
+            account_types=account_types,
+        )
+        dedup = deduplicate_transactions(raw_txs)
+        transfers = detect_internal_transfers(dedup.unique_transactions)
+
+        market_prices: list[MarketPrice] = []
+        if request.live_prices and positions:
+            provider = self._market_provider or YFinanceMarketDataProvider()
+            symbols = sorted({pos.symbol for pos in positions})
+            market_prices = provider.fetch_latest_prices(symbols)
+        else:
+            market_prices = [
+                MarketPrice(
+                    symbol=pos.symbol,
+                    price_date=ref_date,
+                    close_price=pos.market_price,
+                    source=sync_source,
+                )
+                for pos in positions
+                if pos.market_price is not None
+            ]
+
+        snapshot = build_portfolio_snapshot(
+            accounts=accounts,
+            positions=positions,
+            cash_balances=cash_balances,
+            transactions=transfers.transactions,
+            market_prices=market_prices,
+            extra_dq_issues=dedup.dq_issues,
+            as_of=snapshot_ts,
+            reference_date=ref_date,
+        )
+
+        repo = self._get_repo() if request.save_supabase is not False else None
+        should_save = (request.save_supabase is True) or (
+            request.save_supabase is None and repo is not None
+        )
+        if request.save_supabase is True and repo is None:
+            raise ValueError(
+                "save_supabase=true requested, but SUPABASE_URL / SUPABASE_SERVICE_ROLE_KEY "
+                "are not configured."
+            )
+
+        snapshot_id: int | None = None
+        inserted_txs = 0
+        if should_save and repo is not None:
+            repo.upsert_accounts(accounts)
+            inserted_txs = repo.append_transactions(transfers.transactions)
+            snapshot_id = repo.save_snapshot(snapshot)
+            if market_prices:
+                repo.save_market_prices(market_prices)
+
+        return RobinhoodSyncResponse(
+            source=sync_source,
+            as_of=snapshot.as_of,
+            accounts=[a.account_id for a in snapshot.accounts],
+            net_liquidation_value=snapshot.net_liquidation_value,
+            invested_value=snapshot.invested_value,
+            total_cash=snapshot.total_cash,
+            positions_count=len(snapshot.aggregated_positions),
+            transactions_parsed=len(transfers.transactions),
+            transactions_inserted=inserted_txs,
+            dq_status=snapshot.dq_report.status,
+            saved_to_supabase=bool(should_save and repo is not None),
+            snapshot_id=snapshot_id,
+        )
+

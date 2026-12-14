@@ -108,9 +108,30 @@ def _render_sidebar() -> tuple[str, str, bool]:
         value=False,
     )
 
-    if st.sidebar.button("🔄 立即刷新数据", use_container_width=True):
+    if st.sidebar.button("🔄 立即刷新行情与宏观", use_container_width=True):
         st.cache_data.clear()
         st.rerun()
+
+    if st.sidebar.button("📥 同步 Robinhood 实盘持仓", use_container_width=True):
+        with st.sidebar, st.spinner("正在只读同步 Robinhood 持仓与现金..."):
+            try:
+                sync_res = InvestmentApiClient(api_url, timeout=60.0).sync_robinhood(
+                    live_prices=not offline,
+                    save_supabase=True,
+                )
+                st.session_state["last_rh_sync"] = sync_res
+                st.cache_data.clear()
+                st.rerun()
+            except ApiClientError as exc:
+                st.error(f"同步失败：{exc}")
+
+    last_sync = st.session_state.get("last_rh_sync")
+    if isinstance(last_sync, dict):
+        st.sidebar.info(
+            f"已同步 Robinhood（快照 #{last_sync.get('snapshot_id', 'N/A')}）\n\n"
+            f"NLV: {_fmt_usd(last_sync.get('net_liquidation_value'))} · "
+            f"现金: {_fmt_usd(last_sync.get('total_cash'))}"
+        )
 
     st.sidebar.divider()
     try:

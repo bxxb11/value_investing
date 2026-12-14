@@ -252,3 +252,83 @@ def test_cli_serve_and_dashboard_parser() -> None:
     assert dash_args.command == "dashboard"
     assert dash_args.port == 8502
     assert dash_args.api_port == 8001
+
+
+def test_supabase_config_normalizes_bare_project_id(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("SUPABASE_URL", "abcdefghijklmnop")
+    monkeypatch.setenv("SUPABASE_SERVICE_ROLE_KEY", "sb_secret_test")
+    cfg = SupabaseConfig.from_env()
+    assert cfg.url == "https://abcdefghijklmnop.supabase.co"
+    assert cfg.is_configured is True
+
+
+def test_sync_robinhood_endpoint_success_and_login_required(tmp_path: Path) -> None:
+    from investment_agent.ingestion.robin_stocks_client import (
+        RobinhoodInteractiveLoginRequiredError,
+    )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/portfolio_snapshots") and request.method == "POST":
+            return httpx.Response(201, json=[{"id": 42}])
+        return httpx.Response(201, json=[])
+
+    mock_client = httpx.Client(transport=httpx.MockTransport(handler))
+    repo = SupabasePortfolioRepository(
+        SupabaseConfig(url="https://example.supabase.co", service_role_key="sb_secret_test"),
+        client=mock_client,
+    )
+
+    def fake_fetcher() -> dict:
+        return {
+            "accounts": [
+                {
+                    "account_number": "RH-999",
+                    "cash": "5000.00",
+                    "type": "individual",
+                }
+            ],
+            "holdings": {
+                "VOO": {
+                    "quantity": "10",
+                    "average_buy_price": "500.00",
+                    "price": "550.00",
+                    "type": "etf",
+                }
+            },
+            "portfolio": {"equity": "10500.00"},
+            "orders": [],
+            "dividends": [],
+        }
+
+    settings = ApiSettings(
+        config_path=Path("config/investment_constitution.yaml"),
+        samples_dir=Path("data/samples"),
+        journal_path=tmp_path / "decision_logs.jsonl",
+    )
+    service = InvestmentApiService(settings, repo=repo, robinhood_fetcher=fake_fetcher)
+    client = TestClient(create_app(settings=settings, service=service))
+
+    resp = client.post(
+        "/api/v1/sync/robinhood",
+        json={"live_prices": False, "save_supabase": True},
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["saved_to_supabase"] is True
+    assert body["snapshot_id"] == 42
+    assert float(body["net_liquidation_value"]) == pytest.approx(10500.0)
+    assert float(body["total_cash"]) == pytest.approx(5000.0)
+    assert body["positions_count"] == 1
+
+    # Missing cached Robinhood session returns HTTP 400 with actionable guidance
+    def missing_session_fetcher() -> dict:
+        raise RobinhoodInteractiveLoginRequiredError("Run robinhood-login first.")
+
+    err_service = InvestmentApiService(
+        settings, repo=repo, robinhood_fetcher=missing_session_fetcher
+    )
+    err_client = TestClient(create_app(settings=settings, service=err_service))
+    err_resp = err_client.post("/api/v1/sync/robinhood", json={"live_prices": False})
+    assert err_resp.status_code == 400
+    assert "robinhood-login" in err_resp.json()["detail"]
+

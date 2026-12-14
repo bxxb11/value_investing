@@ -20,9 +20,12 @@ from investment_agent.api.schemas import (
     PDIResponse,
     PortfolioOverviewResponse,
     PreTradeChallengeRequest,
+    RobinhoodSyncRequest,
+    RobinhoodSyncResponse,
 )
 from investment_agent.api.service import ApiSettings, InvestmentApiService
 from investment_agent.decisions.challenge import PreTradeChallenge
+from investment_agent.ingestion.robin_stocks_client import RobinhoodInteractiveLoginRequiredError
 
 
 def create_app(
@@ -172,5 +175,20 @@ def create_app(
             raise HTTPException(
                 status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(exc)
             ) from exc
+
+    @app.post(
+        "/api/v1/sync/robinhood",
+        response_model=RobinhoodSyncResponse,
+        dependencies=auth_dep,
+        tags=["Sync"],
+    )
+    def sync_robinhood(
+        request: RobinhoodSyncRequest | None = None,
+    ) -> RobinhoodSyncResponse:
+        payload = request or RobinhoodSyncRequest()
+        try:
+            return api_service.sync_robinhood(payload)
+        except (ValueError, RobinhoodInteractiveLoginRequiredError) as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
 
     return app
