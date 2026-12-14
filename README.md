@@ -17,9 +17,11 @@ A deterministic, recommend-only personal investment decision and portfolio manag
   - **Zero-CSV Robinhood Read-Only MCP Layer**: `robinhood-readonly-mcp` stdio proxy (blocks all order/transfer/write tools at protocol level; compatible with both `robinhood-for-agents` Standard/Web modes and `robinhood-mcp`) + `sync-robinhood` pipeline pushing normalized, reconciled snapshots to Supabase ([docs/robinhood_mcp_setup.md](docs/robinhood_mcp_setup.md)).
   - **Transaction Deduplication & Internal Transfer Detection**: SHA-256 deterministic fingerprinting, `broker_tx_id` conflict detection, and cross-broker transfer exclusion from `net_external_contributions`.
   - **P0 Data Quality Gate**: Blocks formal recommendations (`DataQualityBlockedError`) on critical anomalies or stale prices (`> 1` trading day).
-- **Phase 2 — Analytics, PDI Conflict Resolution & Daily Briefing**:
+- **Phase 2 — Analytics, PDI Conflict Resolution, Daily Briefing & Web Service**:
   - Exact `Decimal` analytics (`XIRR`, `TWR`, `CAGR`, drawdown, IPS constraint checks).
   - Deterministic P0–P4 PDI decision engine, 5-question Pre-Trade Challenge, three-state decision journal, and `daily-briefing` supporting both CSV and `--source supabase` + live `yfinance` closing price refresh.
+  - **Stateless REST API (`src/investment_agent/api/`)**: FastAPI `/api/v1/*` endpoints (`/health`, `/portfolio/overview`, `/strategy/macro-dca`, `/pdi/recommendations`, `/pdi/pre-trade-challenge`, `/decisions`) with OpenAPI `/docs`, strict `RECOMMEND_ONLY` posture, and optional `API_AUTH_TOKEN` header guard.
+  - **Interactive Dashboard (`src/investment_agent/dashboard/`)**: Streamlit + Plotly 3-tab UI (Portfolio Overview & P0 DQ Gate, Macro Tri-Factor Thermometer & DCA Simulator, PDI Decision Center & Pre-Trade Challenge / Decision Journal).
 - **Step A Allocation & Scheme 5+3 Fusion (Multi-Sleeve Routing + Tri-Factor SGOV Shield)**:
   - Zero-sell underweight Core ETF monthly DCA routing (`VOO / QQQM / SCHD / VXUS`) + `5/25` threshold rebalancing (`route-dca`, `check-rebalance`, `set-allocation`).
   - Live Macro Tri-Factor Thermometer (`macro-shield`, wired into `route-dca` & `daily-briefing`) monitoring FRED `BAA10Y` credit spread, live/Shiller `ECY` (`1/PE - DFII10`), `^VIX`, and `VOO` ATH drawdown to trigger T1 (40%) / T2 (55%) SGOV crisis deployment into underweight Core ETFs and gate SGOV refill until calm recovery (`DD > -5%` & `BAA10Y < 2.6%`).
@@ -34,6 +36,8 @@ uv run python -m investment_agent macro-shield
 uv run python -m investment_agent route-dca
 uv run python -m investment_agent daily-briefing --dry-run
 uv run python -m investment_agent sync-robinhood --help
+uv run python -m investment_agent serve        # FastAPI REST API on http://127.0.0.1:8000 (/docs)
+uv run python -m investment_agent dashboard    # Streamlit Dashboard on http://127.0.0.1:8501 (auto-starts API)
 uv run ruff check src tests
 uv run pytest -v
 ```

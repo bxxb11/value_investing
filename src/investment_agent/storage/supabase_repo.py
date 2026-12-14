@@ -330,3 +330,61 @@ class SupabasePortfolioRepository:
             dq_report=dq_report,
         )
         return snapshot_id, snapshot
+
+    def list_snapshot_history(
+        self,
+        *,
+        limit: int = 90,
+        passed_only: bool = False,
+    ) -> list[dict[str, Any]]:
+        """Return chronological portfolio snapshot summary rows for NLV/drawdown curves."""
+        params: dict[str, str] = {
+            "select": (
+                "id,as_of,net_liquidation_value,invested_value,total_cash,"
+                "net_external_contributions,reconciliation_passed,dq_status"
+            ),
+            "order": "as_of.desc,id.desc",
+            "limit": str(limit),
+        }
+        if passed_only:
+            params["dq_status"] = "neq.blocked"
+        rows = self._request("GET", "portfolio_snapshots", params=params) or []
+        # Return oldest-first for charting
+        return list(reversed(rows))
+
+    def list_decision_logs(self, *, limit: int = 100) -> list[DecisionLog]:
+        """Return recorded decision logs ordered newest-first."""
+        rows = (
+            self._request(
+                "GET",
+                "decision_logs",
+                params={"order": "created_at.desc,id.desc", "limit": str(limit)},
+            )
+            or []
+        )
+        entries: list[DecisionLog] = []
+        for row in rows:
+            entries.append(
+                DecisionLog(
+                    symbol=str(row["symbol"]),
+                    decision_state=row["decision_state"],
+                    recommended_action=str(row.get("recommended_action") or ""),
+                    executed_price=(
+                        Decimal(str(row["executed_price"]))
+                        if row.get("executed_price") is not None
+                        else None
+                    ),
+                    executed_quantity=(
+                        Decimal(str(row["executed_quantity"]))
+                        if row.get("executed_quantity") is not None
+                        else None
+                    ),
+                    executed_at=row.get("executed_at"),
+                    reminder_condition=row.get("reminder_condition"),
+                    rejection_reason=row.get("rejection_reason"),
+                    pre_trade_challenge_notes=str(row.get("pre_trade_challenge_notes") or ""),
+                    created_at=row.get("created_at") or datetime.now(UTC),
+                )
+            )
+        return entries
+

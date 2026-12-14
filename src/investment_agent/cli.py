@@ -1001,6 +1001,37 @@ def build_parser() -> argparse.ArgumentParser:
     )
     alloc_p.add_argument("--clear-overrides", action="store_true")
 
+    serve_p = subparsers.add_parser(
+        "serve",
+        help="Start the Phase 2 stateless FastAPI REST API server (default 127.0.0.1:8000).",
+    )
+    serve_p.add_argument("--host", default="127.0.0.1")
+    serve_p.add_argument("--port", type=int, default=8000)
+    serve_p.add_argument("--config", type=Path, default=Path("config/investment_constitution.yaml"))
+    serve_p.add_argument("--samples-dir", type=Path, default=Path("data/samples"))
+    serve_p.add_argument("--valuations", type=Path, default=None)
+    serve_p.add_argument("--journal", type=Path, default=Path("data/imports/decision_logs.jsonl"))
+
+    dash_p = subparsers.add_parser(
+        "dashboard",
+        help=(
+            "Launch the Phase 2 Streamlit interactive Dashboard "
+            "(auto-starts local FastAPI API unless --api-url is set)."
+        ),
+    )
+    dash_p.add_argument("--host", default="127.0.0.1")
+    dash_p.add_argument("--port", type=int, default=8501)
+    dash_p.add_argument("--api-port", type=int, default=8000)
+    dash_p.add_argument(
+        "--api-url",
+        default=None,
+        help="Connect to an already running FastAPI server instead of spawning one.",
+    )
+    dash_p.add_argument("--config", type=Path, default=Path("config/investment_constitution.yaml"))
+    dash_p.add_argument("--samples-dir", type=Path, default=Path("data/samples"))
+    dash_p.add_argument("--valuations", type=Path, default=None)
+    dash_p.add_argument("--journal", type=Path, default=Path("data/imports/decision_logs.jsonl"))
+
     return parser
 
 
@@ -1241,6 +1272,111 @@ def _cmd_set_allocation(
     return 0
 
 
+def _cmd_serve(
+    *,
+    host: str,
+    port: int,
+    config_path: Path,
+    samples_dir: Path,
+    valuations_path: Path | None,
+    journal_path: Path,
+) -> int:
+    import uvicorn
+
+    from investment_agent.api import ApiSettings, create_app
+
+    settings = ApiSettings(
+        config_path=config_path,
+        samples_dir=samples_dir,
+        valuations_path=valuations_path,
+        journal_path=journal_path,
+    )
+    app = create_app(settings=settings)
+    uvicorn.run(app, host=host, port=port)
+    return 0
+
+
+def _cmd_dashboard(
+    *,
+    host: str,
+    port: int,
+    api_port: int,
+    api_url: str | None,
+    config_path: Path,
+    samples_dir: Path,
+    valuations_path: Path | None,
+    journal_path: Path,
+) -> int:
+    import subprocess
+    import time
+
+    import httpx
+
+    from investment_agent.dashboard import app as dashboard_module
+
+    dashboard_file = Path(dashboard_module.__file__).resolve()
+    api_proc: subprocess.Popen[bytes] | None = None
+    target_api_url = api_url or f"http://127.0.0.1:{api_port}"
+
+    if api_url is None:
+        api_cmd = [
+            sys.executable,
+            "-m",
+            "investment_agent",
+            "serve",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            str(api_port),
+            "--config",
+            str(config_path),
+            "--samples-dir",
+            str(samples_dir),
+            "--journal",
+            str(journal_path),
+        ]
+        if valuations_path is not None:
+            api_cmd.extend(["--valuations", str(valuations_path)])
+        api_proc = subprocess.Popen(api_cmd)
+        # Wait briefly for local FastAPI server to accept connections
+        health_url = f"{target_api_url}/api/v1/health"
+        for _ in range(30):
+            if api_proc.poll() is not None:
+                break
+            try:
+                resp = httpx.get(health_url, timeout=0.5)
+                if resp.status_code == 200:
+                    break
+            except httpx.HTTPError:
+                time.sleep(0.2)
+
+    env = os.environ.copy()
+    env["INVEST_AGENT_API_URL"] = target_api_url
+    streamlit_cmd = [
+        sys.executable,
+        "-m",
+        "streamlit",
+        "run",
+        str(dashboard_file),
+        "--server.address",
+        host,
+        "--server.port",
+        str(port),
+        "--server.headless",
+        "true",
+    ]
+    try:
+        completed = subprocess.run(streamlit_cmd, env=env, check=False)
+        return completed.returncode
+    finally:
+        if api_proc is not None and api_proc.poll() is None:
+            api_proc.terminate()
+            try:
+                api_proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                api_proc.kill()
+
+
 def _load_dotenv_if_present(dotenv_path: Path = Path(".env")) -> None:
     """Populate unset environment variables from a local .env file if it exists."""
     if os.environ.get("PYTEST_CURRENT_TEST") or not dotenv_path.is_file():
@@ -1386,6 +1522,26 @@ def main(argv: list[str] | None = None) -> int:
             preset=args.preset,
             overrides=args.override,
             clear_overrides=args.clear_overrides,
+        )
+    if args.command == "serve":
+        return _cmd_serve(
+            host=args.host,
+            port=args.port,
+            config_path=args.config,
+            samples_dir=args.samples_dir,
+            valuations_path=args.valuations,
+            journal_path=args.journal,
+        )
+    if args.command == "dashboard":
+        return _cmd_dashboard(
+            host=args.host,
+            port=args.port,
+            api_port=args.api_port,
+            api_url=args.api_url,
+            config_path=args.config,
+            samples_dir=args.samples_dir,
+            valuations_path=args.valuations,
+            journal_path=args.journal,
         )
     return 1
 

@@ -8,8 +8,9 @@ Reference: [Personal Investment Agent — 产品需求文档 (PRD) v1.2](https:/
    - All CSV parsing, transaction deduplication, cross-broker internal transfer detection, reconciliation, `Decimal` arithmetic, and P0–P4 conflict resolution live in pure, unit-tested Python.
    - Core relational history (`accounts`, `portfolio_snapshots`, `positions`, `tax_lots`, `transactions`, `cash_balances`, `market_prices`, `investment_theses`, `valuation_snapshots`, `recommendations`, `decision_logs`, `data_quality_logs`) resides in **Supabase PostgreSQL** (`supabase/migrations/20261127000001_v1_core_schema.sql`), portable to Google Cloud SQL.
    - Flexible IPS parameters, manual thesis/valuation inputs, and quick decision tracking live in the companion **Google Sheets** workbook (`docs/google_sheets_template.md`).
-2. **Service / API Boundary (Phase 2)**
-   - Exposes deterministic Python engines and repository queries to remote/scheduled callers and optional read-only Robinhood MCP bridges without storing broker credentials or auto-trading tools.
+2. **Service / API Boundary & Interactive Dashboard (Phase 2 — Implemented)**
+   - Stateless FastAPI REST API (`src/investment_agent/api/`) exposes deterministic Python engines and repository queries (`/api/v1/health`, `/api/v1/portfolio/overview`, `/api/v1/strategy/macro-dca`, `/api/v1/pdi/recommendations`, `/api/v1/pdi/pre-trade-challenge`, `/api/v1/decisions`) without storing broker credentials or auto-trading tools (`RECOMMEND_ONLY`).
+   - Streamlit + Plotly interactive Dashboard (`src/investment_agent/dashboard/`) consumes the REST API over HTTP and uses client-side `@st.cache_data` + explicit refresh.
 3. **Antigravity Skills Orchestration (`skill/`)**
    - `skill/` contains the intact Value Investing Agent Team research framework (`SKILL.md` + `references/`).
    - Used for deep-dive moat, earnings quality, capital allocation, multi-method valuation, contrarian edge, and investment memo workflows.
