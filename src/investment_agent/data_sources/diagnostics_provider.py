@@ -170,6 +170,42 @@ def build_default_offline_provider() -> StaticDiagnosticsDataProvider:
     )
 
 
+def select_put_call_expiration(
+    expirations: list[str] | tuple[str, ...],
+    *,
+    today: date | None = None,
+    min_dte: int = 7,
+    preferred_min_dte: int = 21,
+    preferred_max_dte: int = 45,
+) -> str | None:
+    """Select an option expiration excluding <7 DTE 0DTE/1DTE noise, preferring 21-45 DTE."""
+    ref = today or date.today()
+    eligible: list[tuple[int, str]] = []
+    for raw in expirations:
+        try:
+            exp_dt = date.fromisoformat(str(raw).strip()[:10])
+        except ValueError:
+            continue
+        dte = (exp_dt - ref).days
+        if dte >= min_dte:
+            eligible.append((dte, str(raw)))
+
+    if not eligible:
+        return None
+
+    def _rank(item: tuple[int, str]) -> tuple[int, int, int]:
+        dte = item[0]
+        if preferred_min_dte <= dte <= preferred_max_dte:
+            band_dist = 0
+        elif dte < preferred_min_dte:
+            band_dist = preferred_min_dte - dte
+        else:
+            band_dist = dte - preferred_max_dte
+        return (band_dist, abs(dte - 30), dte)
+
+    return min(eligible, key=_rank)[1]
+
+
 class HybridDiagnosticsDataProvider:
     """Live hybrid provider: optional FMP/AlphaVantage + yfinance + SEC EDGAR."""
 
@@ -200,12 +236,13 @@ class HybridDiagnosticsDataProvider:
         except Exception:
             pass
 
-        # Approximate market Put/Call ratio from SPY options volume if available
+        # Approximate market Put/Call ratio from SPY options volume (exclude <7 DTE noise)
         try:
             spy = yf.Ticker("SPY")
             exps = spy.options
-            if exps:
-                chain = spy.option_chain(exps[0])
+            target_exp = select_put_call_expiration(list(exps)) if exps else None
+            if target_exp is not None:
+                chain = spy.option_chain(target_exp)
                 put_vol = float(chain.puts["volume"].fillna(0).sum())
                 call_vol = float(chain.calls["volume"].fillna(0).sum())
                 if call_vol > 0:

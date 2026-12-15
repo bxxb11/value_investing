@@ -249,3 +249,35 @@ def test_hv20_and_rank_live_iv_and_proxy_fallback() -> None:
     rank_proxy, note_proxy = compute_hv20_and_rank(closes, iv_pct=0.0)
     assert rank_proxy is not None and 0.0 <= rank_proxy <= 100.0
     assert "HV20-Proxy" in note_proxy
+
+
+def test_put_call_0dte_filter_and_freeze_enum_removed() -> None:
+    from datetime import date
+
+    from investment_agent.data_sources.diagnostics_provider import select_put_call_expiration
+
+    today = date(2026, 12, 15)
+    # Must skip 0DTE/1DTE/3DTE (<7 DTE) and prefer 21-45 DTE ("2027-01-15" = 31 DTE)
+    chosen = select_put_call_expiration(
+        ["2026-12-15", "2026-12-16", "2026-12-18", "2027-01-15", "2027-03-19"],
+        today=today,
+    )
+    assert chosen == "2027-01-15"
+
+    # If only <7 DTE contracts exist, return None rather than noisy 0DTE
+    assert select_put_call_expiration(["2026-12-15", "2026-12-18"], today=today) is None
+
+    # Dead FREEZE_CHECK_IPS path removed per PRD v1.4/v1.5
+    assert "FREEZE_CHECK_IPS" not in DCAPacingAction.__members__
+
+
+def test_nominal_erp_and_real_ecy_labels_are_explicit() -> None:
+    provider = build_default_offline_provider()
+    report = run_diagnostics(
+        symbols=["VOO"],
+        provider=provider,
+        as_of=datetime(2026, 11, 28, 14, 0, tzinfo=UTC),
+    )
+    md = format_diagnostics_markdown(report)
+    assert "名义 ERP (^TNX)" in md
+

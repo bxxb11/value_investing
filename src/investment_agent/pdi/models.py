@@ -66,6 +66,7 @@ class ThesisRecord(BaseModel):
     capital_allocation_grade: str | None = None
     kill_criteria: list[str] = Field(default_factory=list)
     as_of: date | None = None
+    last_reviewed: date | None = None
 
 
 class ValuationAnchor(BaseModel):
@@ -100,6 +101,10 @@ class PDIRecommendation(BaseModel):
     confidence: ConfidenceLevel = ConfidenceLevel.MEDIUM
     re_eval_trigger: str = ""
     requires_pre_trade_challenge: bool = False
+    assumptions_stale: bool = False
+    rule_code: str = ""
+    active_override_id: str | None = None
+    override_status_note: str = ""
     as_of: datetime
 
 

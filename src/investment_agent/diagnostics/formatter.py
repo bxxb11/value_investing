@@ -67,7 +67,7 @@ def _format_deep_dive(d: TickerDiagnostic) -> list[str]:
 
     extra_val: list[str] = [
         f"盈利收益率={_fmt(v.earnings_yield_pct, '%')}",
-        f"ERP={_fmt(v.erp_pct, '%')}",
+        f"名义 ERP (^TNX)={_fmt(v.erp_pct, '%')}",
     ]
     if v.dividend_yield_pct is not None:
         div_p = (
@@ -113,7 +113,7 @@ def format_diagnostics_markdown(report: DiagnosticsReport) -> str:
         f"**宏观锚点：** {' | '.join(macro_parts)}",
         "",
         "### 1. 核心指标总览对比表",
-        "| 标的 | 现价 | TTM P/E | Fwd P/E | 5Y/10Y分位 | ERP | "
+        "| 标的 | 现价 | TTM P/E | Fwd P/E | 5Y/10Y分位 | 名义 ERP (^TNX) | "
         "日/周 RSI | 200DMA偏离(Z) | 52W回撤 | 二维状态 | DCA 节奏 |",
         "| :--- | ---: | ---: | ---: | :---: | ---: | :---: | :---: | ---: | :--- | :--- |",
     ]

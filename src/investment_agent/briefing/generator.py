@@ -11,6 +11,7 @@ from __future__ import annotations
 from datetime import date, datetime
 from decimal import Decimal
 from html import escape
+from typing import TYPE_CHECKING
 
 from pydantic import BaseModel
 
@@ -20,6 +21,7 @@ from investment_agent.diagnostics.formatter import format_diagnostics_markdown
 from investment_agent.diagnostics.models import DiagnosticsReport
 from investment_agent.models.domain import PortfolioSnapshot
 from investment_agent.pdi.models import PDIAction, PDIRecommendation, PDIRunResult
+from investment_agent.quality.gate import find_stale_broker_snapshots
 from investment_agent.strategy import (
     DCARoutingPlan,
     RebalanceReport,
@@ -28,6 +30,9 @@ from investment_agent.strategy import (
     format_shield_markdown,
     format_strategy_markdown,
 )
+
+if TYPE_CHECKING:
+    from investment_agent.knowledge.models import KnowledgeContext
 
 
 class BriefingDocument(BaseModel):
@@ -89,6 +94,10 @@ def _action_badge_style(action: PDIAction) -> tuple[str, str]:
 
 
 def _concise_rec_note(rec: PDIRecommendation) -> str:
+    if rec.active_override_id:
+        return f"已认知例外静默中 ({rec.active_override_id})"
+    if rec.override_status_note and "INVALIDATED" in rec.override_status_note:
+        return f"例外失效已唤醒：{rec.override_status_note[:70]}"
     if rec.conflict_resolution_note:
         note = rec.conflict_resolution_note
         if len(note) > 85:
@@ -234,7 +243,7 @@ def _render_shield_html(shield_plan: ShieldDeploymentPlan | None) -> str:
         f'<strong style="font-size:13px;color:#0F172A;">{escape(vix)}</strong></td>'
         f'<td style="font-size:11px;color:#64748B;">{escape(m.benchmark_symbol)} 回撤<br>'
         f'<strong style="font-size:13px;color:{dd_color};">{escape(dd)}</strong></td>'
-        f'<td style="font-size:11px;color:#64748B;">ECY<br>'
+        f'<td style="font-size:11px;color:#64748B;">实际 ECY (DFII10)<br>'
         f'<strong style="font-size:13px;color:#0F172A;">{escape(ecy)}</strong></td>'
         f'<td style="font-size:11px;color:#64748B;">T10Y2Y<br>'
         f'<strong style="font-size:13px;color:#0F172A;">{escape(curve)}</strong></td>'
@@ -250,6 +259,8 @@ def _render_core_holdings_html(
     rebalance: RebalanceReport | None,
     core_symbols: list[str],
     core_etfs: set[str],
+    *,
+    observation_mode: bool = False,
 ) -> str:
     pos_by_sym = {agg.symbol.upper(): agg for agg in snapshot.aggregated_positions}
     rec_by_sym = {rec.symbol.upper(): rec for rec in pdi_result.recommendations}
@@ -269,7 +280,13 @@ def _render_core_holdings_html(
         )
         weight_str = f"{pos.weight_pct:.2f}%" if pos is not None else "0.00%"
         tag = ' <span style="color:#2563EB;font-size:10px;">CORE</span>' if sym in core_etfs else ""
-        if rec is not None:
+        if observation_mode:
+            badge = (
+                '<span style="background:#F1F5F9;color:#475569;font-size:11px;'
+                'padding:2px 7px;border-radius:999px;">观察暂停</span>'
+            )
+            note = "持仓快照超30天未校准，暂停买卖建议"
+        elif rec is not None:
             bg, fg = _action_badge_style(rec.action)
             badge = (
                 f'<span style="background:{bg};color:{fg};font-size:11px;font-weight:600;'
@@ -469,6 +486,92 @@ def _render_reminders_and_discipline_html(
     )
 
 
+def _render_review_triggers_html(knowledge_context: KnowledgeContext | None) -> str:
+    if knowledge_context is None or not knowledge_context.review_triggers:
+        return ""
+    has_warning = any(t.severity == "warning" for t in knowledge_context.review_triggers)
+    bg = "#FEF2F2" if has_warning else "#FFFBEB"
+    border = "#DC2626" if has_warning else "#D97706"
+    fg = "#991B1B" if has_warning else "#92400E"
+    items = "".join(
+        f'<li style="margin:3px 0;">{escape(t.message)}</li>'
+        for t in knowledge_context.review_triggers
+    )
+    return (
+        f'<div style="background:{bg};border:1px solid #E2E8F0;border-left:4px solid {border};'
+        'border-radius:10px;padding:12px 16px;margin:12px 0;">'
+        f'<div style="font-size:13px;font-weight:700;color:{fg};">'
+        '🔔 复盘触发与例外唤醒提醒（Review Triggers）</div>'
+        f'<ul style="margin:6px 0 0 18px;padding:0;font-size:12px;color:#334155;">{items}</ul>'
+        '</div>'
+    )
+
+
+def _render_active_overrides_html(
+    knowledge_context: KnowledgeContext | None,
+    pdi_result: PDIRunResult,
+) -> str:
+    if knowledge_context is None or not knowledge_context.active_overrides:
+        return ""
+    rec_by_sym = {r.symbol.upper(): r for r in pdi_result.recommendations}
+    items_html: list[str] = []
+    for ov in knowledge_context.active_overrides:
+        rec = rec_by_sym.get(ov.symbol.upper())
+        obj_act = rec.action.value if rec is not None else "N/A"
+        items_html.append(
+            f'<li style="margin:4px 0;"><strong>{escape(ov.symbol)}</strong> '
+            f'<code>{escape(ov.override_id)}</code> · 客观建议 <strong>{escape(obj_act)}</strong>'
+            f'（静默中，剩余 {ov.days_remaining} 天，至 {ov.expires_at.isoformat()}）：'
+            f'{escape(ov.reason)}</li>'
+        )
+    cnt = len(knowledge_context.active_overrides)
+    return (
+        '<details style="background:#FFFFFF;border:1px solid #E2E8F0;border-radius:10px;'
+        'padding:12px 16px;margin:12px 0;">'
+        '<summary style="cursor:pointer;font-size:13px;font-weight:700;color:#334155;">'
+        f'🔇 Active Overrides（已认知例外静默中 · {cnt} 条）</summary>'
+        f'<ul style="margin:8px 0 0 18px;padding:0;font-size:12px;color:#475569;">'
+        f'{"".join(items_html)}</ul>'
+        '</details>'
+    )
+
+
+def _render_knowledge_notes_html(
+    knowledge_context: KnowledgeContext | None,
+    core_symbols: list[str],
+) -> str:
+    if knowledge_context is None:
+        return ""
+    items: list[str] = []
+    for sym in core_symbols:
+        dossier = knowledge_context.dossier_summaries.get(sym.upper())
+        lessons = knowledge_context.matched_lessons.get(sym.upper(), [])
+        if dossier is None and not lessons:
+            continue
+        parts: list[str] = []
+        if dossier is not None and dossier.one_line_thesis:
+            parts.append(f"论点：{escape(dossier.one_line_thesis)}")
+        for lsn in lessons[:2]:
+            parts.append(f"教训[{escape(lsn.id)}]：{escape(lsn.title)}")
+        if parts:
+            items.append(
+                f'<li style="margin:3px 0;"><strong>{escape(sym)}</strong> — '
+                + "；".join(parts)
+                + "</li>"
+            )
+    if not items:
+        return ""
+    return (
+        '<div style="background:#FFFFFF;border:1px solid #E2E8F0;border-radius:10px;'
+        'padding:12px 16px;margin:12px 0;">'
+        '<div style="font-size:13px;font-weight:700;color:#0F172A;margin-bottom:6px;">'
+        '📚 投研档案与历史教训上下文</div>'
+        f'<ul style="margin:4px 0 0 18px;padding:0;font-size:12px;color:#475569;">'
+        f'{"".join(items)}</ul>'
+        '</div>'
+    )
+
+
 def generate_daily_briefing(
     snapshot: PortfolioSnapshot,
     pdi_result: PDIRunResult,
@@ -481,6 +584,7 @@ def generate_daily_briefing(
     previous_nlv: Decimal | None = None,
     previous_as_of: datetime | None = None,
     deferred_decisions: list[DecisionLog] | None = None,
+    knowledge_context: KnowledgeContext | None = None,
 ) -> BriefingDocument:
     """Render a 30-second Chinese executive daily briefing with smart 3-tier escalation."""
     date_label = snapshot.as_of.date().isoformat()
@@ -538,14 +642,35 @@ def generate_daily_briefing(
     # --- Compute core focus symbols, NLV delta, and smart escalation ---
     core_symbols, core_etfs = _select_core_symbols(snapshot, constitution)
     core_set = set(core_symbols)
+    suppressed_syms = (
+        {ov.symbol.upper() for ov in knowledge_context.active_overrides}
+        if knowledge_context is not None
+        else set()
+    )
+    woken_overrides = (
+        list(knowledge_context.woken_overrides) if knowledge_context is not None else []
+    )
+
+    stale_brokers = find_stale_broker_snapshots(
+        snapshot.broker_basis_dates,
+        reference_date=snapshot.as_of.date(),
+        max_age_days=30,
+    )
+    observation_mode = bool(stale_brokers)
 
     core_strong_buys = [
         rec
         for rec in pdi_result.recommendations
-        if rec.symbol.upper() in core_set and rec.action == PDIAction.STRONG_BUY
+        if rec.symbol.upper() in core_set
+        and rec.action == PDIAction.STRONG_BUY
+        and not rec.active_override_id
+        and rec.symbol.upper() not in suppressed_syms
     ]
     shield_triggered = bool(effective_shield and effective_shield.is_actionable_deployment)
-    urgent_attention = bool(core_strong_buys or pdi_result.drawdown_review_triggered)
+    urgent_attention = bool(
+        (not observation_mode)
+        and (core_strong_buys or pdi_result.drawdown_review_triggered or woken_overrides)
+    )
     is_no_action = not shield_triggered and not urgent_attention
 
     # NLV delta vs previous snapshot
@@ -574,7 +699,7 @@ def generate_daily_briefing(
         bm = effective_shield.macro_signals.benchmark_symbol
         voo_dd_str = f" · {bm}回撤 {effective_shield.macro_signals.benchmark_drawdown_pct:.1f}%"
 
-    # 3-Tier Smart Subject Line
+    # 3-Tier Smart Subject Line (plus 30d Observation Downgrade per PRD v1.5 PR-5)
     if shield_triggered and effective_shield is not None:
         tier_tag = "T2" if effective_shield.regime == ShieldRegime.DEPLOY_T2 else "T1"
         subject = (
@@ -584,18 +709,30 @@ def generate_daily_briefing(
         banner_bg, banner_border, banner_fg = "#FEF2F2", "#DC2626", "#991B1B"
         banner_title = f"🔥 护盾危机部署触发（{tier_tag}）— 建议人工复核执行"
         banner_sub = effective_shield.headline
+    elif observation_mode:
+        stale_desc = "、".join(f"{b}({age}天)" for b, _, age in stale_brokers)
+        subject = f"🔭 [观察模式 · 快照超30天未校准] NLV {nlv_k}{delta_subject_str} · 暂停买卖卡"
+        banner_bg, banner_border, banner_fg = "#F8FAFC", "#64748B", "#334155"
+        banner_title = f"🔭 观察简报模式 — 持仓快照超 30 天未校准（{stale_desc}）"
+        banner_sub = (
+            "为防止基于过时持仓误报买卖建议，今日已自动暂停个股/仓位行动卡；"
+            "请先同步最新券商持仓或 Fidelity CSV。"
+        )
     elif urgent_attention:
         reasons_short: list[str] = []
         if core_strong_buys:
             syms = "/".join(r.symbol for r in core_strong_buys)
             reasons_short.append(f"{syms} Strong Buy")
+        if woken_overrides:
+            w_syms = "/".join(w.symbol for w in woken_overrides)
+            reasons_short.append(f"{w_syms} 例外唤醒")
         if pdi_result.drawdown_review_triggered:
             reasons_short.append("回撤复盘触发")
         reason_str = " · ".join(reasons_short)
         subject = f"⚡ [今日需关注] NLV {nlv_k}{delta_subject_str} · {reason_str}"
         banner_bg, banner_border, banner_fg = "#FFFBEB", "#D97706", "#92400E"
         banner_title = f"⚡ 今日需关注：{reason_str}"
-        banner_sub = "核心标的触发高优先级信号，请结合下方简表与 5 问挑战决策。"
+        banner_sub = "核心标的触发高优先级信号或例外唤醒，请结合下方简表与 5 问挑战决策。"
     else:
         dca_amt = constitution.get_parameter_decimal("dca_amount_usd")
         dca_freq = constitution.parameters["dca_frequency"].value
@@ -651,10 +788,18 @@ def generate_daily_briefing(
         '</div>'
     )
 
+    triggers_html = _render_review_triggers_html(knowledge_context)
     shield_html = _render_shield_html(effective_shield)
     core_html = _render_core_holdings_html(
-        snapshot, pdi_result, rebalance_report, core_symbols, core_etfs
+        snapshot,
+        pdi_result,
+        rebalance_report,
+        core_symbols,
+        core_etfs,
+        observation_mode=observation_mode,
     )
+    overrides_html = _render_active_overrides_html(knowledge_context, pdi_result)
+    knowledge_notes_html = _render_knowledge_notes_html(knowledge_context, core_symbols)
     dca_html = _render_dca_and_progress_html(dca_plan, rebalance_report)
     reminders_html = _render_reminders_and_discipline_html(
         pending_deferred, discipline_note, pdi_result.ips_warnings
@@ -668,8 +813,11 @@ def generate_daily_briefing(
         'color:#0F172A;">'
         '<div style="max-width:640px;margin:0 auto;">'
         f'{top_card_html}'
+        f'{triggers_html}'
         f'{shield_html}'
         f'{core_html}'
+        f'{overrides_html}'
+        f'{knowledge_notes_html}'
         f'{dca_html}'
         f'{reminders_html}'
         '<div style="text-align:center;font-size:11px;color:#94A3B8;margin-top:14px;">'
@@ -685,10 +833,12 @@ def generate_daily_briefing(
         f"Execution Mode: {constitution.execution_mode} (Recommend Only)",
         f"状态：{banner_title}",
     ]
-    if is_no_action:
+    if is_no_action and not observation_mode:
         text_lines.append(
             f"No Action Required — 组合健康，维持既定 DCA 计划 (${dca_amt}/{dca_freq})."
         )
+    elif observation_mode:
+        text_lines.append("观察模式：持仓快照超 30 天未校准，已暂停买卖行动卡。")
     text_lines.extend(
         [
             f"NLV: {_fmt_usd(snapshot.net_liquidation_value)}{delta_subject_str} | "
@@ -700,6 +850,12 @@ def generate_daily_briefing(
     if staleness_warning:
         text_lines.append(f"提示：{staleness_warning}")
 
+    if knowledge_context is not None and knowledge_context.review_triggers:
+        text_lines.append("")
+        text_lines.append("复盘触发与例外唤醒提醒（Review Triggers）：")
+        for t in knowledge_context.review_triggers:
+            text_lines.append(f"- {t.message}")
+
     # Core holdings text summary
     pos_by_sym = {agg.symbol.upper(): agg for agg in snapshot.aggregated_positions}
     rec_by_sym = {rec.symbol.upper(): rec for rec in pdi_result.recommendations}
@@ -710,11 +866,27 @@ def generate_daily_briefing(
         rec = rec_by_sym.get(sym)
         if pos is None and rec is None:
             continue
-        act = rec.action.value if rec is not None else "待建仓"
+        act = (
+            "观察暂停"
+            if observation_mode
+            else (rec.action.value if rec is not None else "待建仓")
+        )
         wt = f"{pos.weight_pct:.2f}%" if pos is not None else "0.00%"
         px = _fmt_usd(rec.current_price if rec is not None else pos.market_price if pos else None)
-        note = _concise_rec_note(rec) if rec is not None else "目标 Core ETF"
+        note = (
+            "持仓快照超30天未校准，暂停买卖建议"
+            if observation_mode
+            else (_concise_rec_note(rec) if rec is not None else "目标 Core ETF")
+        )
         text_lines.append(f"- {sym}: {act} | 现价 {px} | 权重 {wt} | {note}")
+
+    if knowledge_context is not None and knowledge_context.active_overrides:
+        text_lines.append("")
+        text_lines.append("Active Overrides（已认知例外静默中）：")
+        for ov in knowledge_context.active_overrides:
+            text_lines.append(
+                f"- {ov.symbol} [{ov.override_id}] (剩余 {ov.days_remaining} 天): {ov.reason}"
+            )
 
     if pending_deferred:
         text_lines.append("")

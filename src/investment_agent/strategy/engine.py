@@ -95,19 +95,25 @@ def _compute_sleeve_actuals(
     return sleeves, {k: _q2(v) for k, v in actual_pct.items()}, breakdowns, prohibited_holdings
 
 
-def _regime_multiplier(diag: TickerDiagnostic | None) -> tuple[Decimal, str]:
+def _regime_multiplier(
+    diag: TickerDiagnostic | None,
+    *,
+    undervalued_mult: Decimal = Decimal("1.25"),
+    neutral_mult: Decimal = Decimal("1.00"),
+    overvalued_mult: Decimal = Decimal("0.75"),
+) -> tuple[Decimal, str]:
     if diag is None:
-        return Decimal("1.00"), "Neutral (1.00x)"
+        return neutral_mult, f"Neutral ({neutral_mult:.2f}x)"
     val_r = diag.valuation.valuation_regime
     tech_r = diag.technicals.technical_regime
     if val_r == ValuationRegime.UNDERVALUED or tech_r == TechnicalRegime.OVERSOLD:
-        return Decimal("1.25"), f"{val_r.value}/{tech_r.value} (1.25x)"
+        return undervalued_mult, f"{val_r.value}/{tech_r.value} ({undervalued_mult:.2f}x)"
     if val_r == ValuationRegime.OVERVALUED and tech_r in {
         TechnicalRegime.OVERBOUGHT,
         TechnicalRegime.STRONG,
     }:
-        return Decimal("0.75"), f"{val_r.value}/{tech_r.value} (0.75x)"
-    return Decimal("1.00"), f"{val_r.value}/{tech_r.value} (1.00x)"
+        return overvalued_mult, f"{val_r.value}/{tech_r.value} ({overvalued_mult:.2f}x)"
+    return neutral_mult, f"{val_r.value}/{tech_r.value} ({neutral_mult:.2f}x)"
 
 
 def _route_amount_to_core_etfs(
@@ -118,6 +124,9 @@ def _route_amount_to_core_etfs(
     diag_map: dict[str, TickerDiagnostic],
     min_ticket: Decimal,
     notes: list[str],
+    undervalued_mult: Decimal = Decimal("1.25"),
+    neutral_mult: Decimal = Decimal("1.00"),
+    overvalued_mult: Decimal = Decimal("0.75"),
 ) -> dict[str, Decimal]:
     """Deterministically route a USD amount strictly to underweight Core ETF sleeves (Scheme 5)."""
     eligible = [
@@ -131,7 +140,12 @@ def _route_amount_to_core_etfs(
     scores: dict[str, Decimal] = {}
     mults: dict[str, tuple[Decimal, str]] = {}
     for k, s in eligible:
-        mult, m_note = _regime_multiplier(diag_map.get(k))
+        mult, m_note = _regime_multiplier(
+            diag_map.get(k),
+            undervalued_mult=undervalued_mult,
+            neutral_mult=neutral_mult,
+            overvalued_mult=overvalued_mult,
+        )
         mults[k] = (mult, m_note)
         deficit = max(_ZERO, s.target_pct - actual_pct.get(k, _ZERO))
         if deficit > _ZERO:
@@ -169,13 +183,21 @@ def _build_routing_lines(
     sleeves: dict[str, SleeveTarget],
     actual_pct: dict[str, Decimal],
     diag_map: dict[str, TickerDiagnostic],
+    undervalued_mult: Decimal = Decimal("1.25"),
+    neutral_mult: Decimal = Decimal("1.00"),
+    overvalued_mult: Decimal = Decimal("0.75"),
 ) -> list[DCARoutingLine]:
     lines: list[DCARoutingLine] = []
     for k, amt in sorted(allocations.items(), key=lambda kv: kv[1], reverse=True):
         s_cfg = sleeves[k]
         act = actual_pct.get(k, _ZERO)
         deficit = _q2(max(_ZERO, s_cfg.target_pct - act))
-        mult, m_note = _regime_multiplier(diag_map.get(k))
+        mult, m_note = _regime_multiplier(
+            diag_map.get(k),
+            undervalued_mult=undervalued_mult,
+            neutral_mult=neutral_mult,
+            overvalued_mult=overvalued_mult,
+        )
         lines.append(
             DCARoutingLine(
                 symbol=k,
@@ -308,6 +330,7 @@ def evaluate_shield_deployment(
     deployment_lines: list[DCARoutingLine] = []
 
     if regime in {ShieldRegime.DEPLOY_T1, ShieldRegime.DEPLOY_T2}:
+        cal = constitution.engine_calibration
         raw_deploy = _q2(deployable_usd * (deploy_fraction / _HUNDRED))
         min_ticket = strategy.min_dca_ticket_usd
         if deployable_usd < min_ticket:
@@ -328,9 +351,18 @@ def evaluate_shield_deployment(
                     diag_map=diag_map,
                     min_ticket=min_ticket,
                     notes=route_notes,
+                    undervalued_mult=cal.dca_undervalued_multiplier,
+                    neutral_mult=cal.dca_neutral_multiplier,
+                    overvalued_mult=cal.dca_overvalued_multiplier,
                 )
             deployment_lines = _build_routing_lines(
-                allocs, sleeves=sleeves, actual_pct=actual_pct, diag_map=diag_map
+                allocs,
+                sleeves=sleeves,
+                actual_pct=actual_pct,
+                diag_map=diag_map,
+                undervalued_mult=cal.dca_undervalued_multiplier,
+                neutral_mult=cal.dca_neutral_multiplier,
+                overvalued_mult=cal.dca_overvalued_multiplier,
             )
             notes.extend(route_notes)
             notes.append(
@@ -460,6 +492,7 @@ def route_monthly_dca(
                 )
 
     # 2. Route remaining DCA strictly to dca_eligible sleeves (Core ETFs; never Satellite)
+    cal = constitution.engine_calibration
     if remaining > _ZERO:
         core_allocs = _route_amount_to_core_etfs(
             remaining,
@@ -468,6 +501,9 @@ def route_monthly_dca(
             diag_map=diag_map,
             min_ticket=strategy.min_dca_ticket_usd,
             notes=notes,
+            undervalued_mult=cal.dca_undervalued_multiplier,
+            neutral_mult=cal.dca_neutral_multiplier,
+            overvalued_mult=cal.dca_overvalued_multiplier,
         )
         for k, amt in core_allocs.items():
             allocations[k] = allocations.get(k, _ZERO) + amt
@@ -477,6 +513,9 @@ def route_monthly_dca(
         sleeves=sleeves,
         actual_pct=actual_pct,
         diag_map=diag_map,
+        undervalued_mult=cal.dca_undervalued_multiplier,
+        neutral_mult=cal.dca_neutral_multiplier,
+        overvalued_mult=cal.dca_overvalued_multiplier,
     )
 
     return DCARoutingPlan(
@@ -600,7 +639,7 @@ def format_shield_markdown(shield_plan: ShieldDeploymentPlan) -> str:
             f"ATH {_fmt_opt(m.benchmark_ath, '')} |"
         ),
         (
-            f"| 超额收益率 `ECY` | {_fmt_opt(m.ecy_pct, '%')} "
+            f"| 实际超额收益率 `ECY (DFII10)` | {_fmt_opt(m.ecy_pct, '%')} "
             "| >= 2.0% (T1回撤门控) | 危机免门控 | "
             f"PE/CAPE {_fmt_opt(m.valuation_multiple)} − "
             f"实际10Y {_fmt_opt(m.real_10y_yield_pct, '%')} |"

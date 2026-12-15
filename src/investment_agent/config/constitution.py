@@ -184,6 +184,21 @@ class AllocationStrategyConfig(BaseModel):
         return {s.strip().upper() for s in self.prohibited_symbols if s.strip()}
 
 
+class EngineCalibrationConfig(BaseModel):
+    """Externalized soft thresholds and multipliers for deterministic engines (PRD v1.5 PR-3)."""
+
+    dca_undervalued_multiplier: Decimal = Field(default=Decimal("1.25"), gt=Decimal("0"))
+    dca_neutral_multiplier: Decimal = Field(default=Decimal("1.00"), gt=Decimal("0"))
+    dca_overvalued_multiplier: Decimal = Field(default=Decimal("0.75"), gt=Decimal("0"))
+    valuation_undervalued_pe_pct: float = Field(default=20.0, ge=0.0, le=50.0)
+    valuation_overvalued_pe_pct: float = Field(default=80.0, ge=50.0, le=100.0)
+    valuation_overvalued_erp_floor_pct: float = Field(default=-0.5)
+    p3_strong_buy_pe_5y_pct: float = Field(default=10.0, ge=0.0, le=50.0)
+    outcome_horizons_days: list[int] = Field(default_factory=lambda: [30, 90, 180])
+    repeated_rejection_threshold: int = Field(default=2, ge=1)
+    max_override_ttl_days: int = Field(default=180, ge=1, le=365)
+
+
 class InvestmentConstitution(BaseModel):
     """Validated Investment Constitution (IPS) configuration."""
 
@@ -196,6 +211,7 @@ class InvestmentConstitution(BaseModel):
     )
     hard_prohibitions: HardProhibitions
     allocation_strategy: AllocationStrategyConfig | None = None
+    engine_calibration: EngineCalibrationConfig = Field(default_factory=EngineCalibrationConfig)
     revision_history: list[dict[str, Any]] = Field(default_factory=list)
 
     @property

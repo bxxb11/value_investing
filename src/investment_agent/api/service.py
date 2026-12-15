@@ -49,6 +49,7 @@ from investment_agent.data_sources.market_data import (
     MarketDataProvider,
     YFinanceMarketDataProvider,
 )
+from investment_agent.data_sources.sec_edgar import FundamentalSummary, SecEdgarClient
 from investment_agent.decisions.challenge import PreTradeChallenge, generate_pre_trade_challenge
 from investment_agent.decisions.journal import DecisionLog, JsonlDecisionJournal
 from investment_agent.diagnostics import run_diagnostics
@@ -67,6 +68,7 @@ from investment_agent.ingestion.transfers import detect_internal_transfers
 from investment_agent.models.domain import (
     Account,
     AccountType,
+    AssetType,
     CashBalance,
     DataQualityStatus,
     MarketPrice,
@@ -132,6 +134,11 @@ def _load_pdi_inputs(
             capital_allocation_grade=data.get("capital_allocation_grade"),
             kill_criteria=list(data.get("kill_criteria") or []),
             as_of=date.fromisoformat(str(data["as_of"])) if data.get("as_of") else None,
+            last_reviewed=(
+                date.fromisoformat(str(data["last_reviewed"]))
+                if data.get("last_reviewed")
+                else None
+            ),
         )
     valuations: dict[str, ValuationAnchor] = {}
     for sym, data in (raw.get("valuations") or {}).items():
@@ -159,6 +166,7 @@ class InvestmentApiService:
         market_provider: MarketDataProvider | None = None,
         macro_provider: MacroSignalsProvider | None = None,
         diagnostics_provider: DiagnosticsDataProvider | None = None,
+        edgar_client: SecEdgarClient | None = None,
         robinhood_fetcher: Callable[[], dict[str, Any]] | None = None,
     ) -> None:
         self.settings = settings or ApiSettings()
@@ -166,6 +174,7 @@ class InvestmentApiService:
         self._market_provider = market_provider
         self._macro_provider = macro_provider
         self._diagnostics_provider = diagnostics_provider
+        self._edgar_client = edgar_client
         self._robinhood_fetcher = robinhood_fetcher
 
     def _get_repo(self) -> SupabasePortfolioRepository | None:
@@ -526,7 +535,26 @@ class InvestmentApiService:
             portfolio_symbols=portfolio_syms,
             provider=diag_provider,
             as_of=snapshot.as_of,
+            calibration=constitution.engine_calibration,
         )
+        active_edgar = (
+            self._edgar_client
+            if self._edgar_client is not None
+            else (SecEdgarClient() if not offline else None)
+        )
+        fundamentals_by_symbol: dict[str, FundamentalSummary] = {}
+        if active_edgar is not None:
+            ref_day = snapshot.as_of.date()
+            for agg in snapshot.aggregated_positions:
+                if agg.asset_type != AssetType.EQUITY:
+                    continue
+                sym = agg.symbol.upper()
+                try:
+                    fundamentals_by_symbol[sym] = active_edgar.fetch_fundamental_summary(
+                        sym, reference_date=ref_day
+                    )
+                except Exception:
+                    continue
         pdi_result = evaluate_portfolio_decisions(
             snapshot,
             constitution,
@@ -534,6 +562,7 @@ class InvestmentApiService:
             valuations=valuations,
             sector_by_symbol=sectors,
             diagnostics=diagnostics,
+            fundamentals_by_symbol=fundamentals_by_symbol or None,
         )
         return PDIResponse(
             data_source=data_source,

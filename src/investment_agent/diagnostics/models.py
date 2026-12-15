@@ -42,7 +42,6 @@ class DCAPacingAction(StrEnum):
     ACCELERATE_DCA = "Accelerate DCA"
     NORMAL_DCA = "Normal DCA"
     BASE_DCA_ONLY = "Base DCA Only (No Lump-Sum)"
-    FREEZE_CHECK_IPS = "Freeze / Check IPS"
 
 
 class HistoricalPEStats(BaseModel):

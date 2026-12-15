@@ -31,6 +31,7 @@ from investment_agent.data_sources.market_data import (
     MarketDataProvider,
     YFinanceMarketDataProvider,
 )
+from investment_agent.data_sources.sec_edgar import FundamentalSummary, SecEdgarClient
 from investment_agent.decisions.challenge import generate_pre_trade_challenge
 from investment_agent.decisions.journal import (
     DecisionLog,
@@ -38,6 +39,10 @@ from investment_agent.decisions.journal import (
     JsonlDecisionJournal,
 )
 from investment_agent.diagnostics import format_diagnostics_markdown, run_diagnostics
+from investment_agent.goal_tracker import (
+    format_goal_simulation_markdown,
+    simulate_retirement_goal,
+)
 from investment_agent.ingestion.deduplicator import deduplicate_transactions
 from investment_agent.ingestion.fidelity import (
     parse_fidelity_positions_csv,
@@ -57,10 +62,26 @@ from investment_agent.ingestion.robinhood_mcp_client import (
     load_payload_file,
 )
 from investment_agent.ingestion.transfers import detect_internal_transfers
+from investment_agent.knowledge import (
+    InvalidationTriggers,
+    KnowledgeStore,
+    OverrideScope,
+    RecommendationLedgerEntry,
+    RejectionCategory,
+    ScopedOverride,
+    build_knowledge_context,
+    detect_patterns,
+    evaluate_outcomes,
+    format_knowledge_status_markdown,
+    format_outcomes_markdown,
+    format_patterns_markdown,
+    get_knowledge_status,
+)
 from investment_agent.mcp.readonly_proxy import ReadOnlyMcpProxy, resolve_upstream_command
 from investment_agent.models.domain import (
     Account,
     AccountType,
+    AssetType,
     CashBalance,
     MarketPrice,
     PortfolioSnapshot,
@@ -289,6 +310,8 @@ def _load_pdi_inputs(
     sectors = {str(k).upper(): str(v) for k, v in (raw.get("sectors") or {}).items()}
     theses: dict[str, ThesisRecord] = {}
     for sym, node in (raw.get("theses") or {}).items():
+        as_of_raw = node.get("as_of")
+        last_rev_raw = node.get("last_reviewed")
         theses[str(sym).upper()] = ThesisRecord(
             symbol=str(sym).upper(),
             status=FundamentalsStatus(node.get("status", "healthy")),
@@ -297,18 +320,42 @@ def _load_pdi_inputs(
             earnings_quality_grade=node.get("earnings_quality_grade"),
             capital_allocation_grade=node.get("capital_allocation_grade"),
             kill_criteria=node.get("kill_criteria") or [],
+            as_of=date.fromisoformat(str(as_of_raw)) if as_of_raw else None,
+            last_reviewed=date.fromisoformat(str(last_rev_raw)) if last_rev_raw else None,
         )
     valuations: dict[str, ValuationAnchor] = {}
     for sym, node in (raw.get("valuations") or {}).items():
+        as_of_val = node.get("as_of")
         valuations[str(sym).upper()] = ValuationAnchor(
             symbol=str(sym).upper(),
             bear_value=Decimal(str(node["bear_value"])),
             base_value=Decimal(str(node["base_value"])),
             bull_value=Decimal(str(node["bull_value"])),
             assumptions_stale=bool(node.get("assumptions_stale", False)),
+            as_of=date.fromisoformat(str(as_of_val)) if as_of_val else None,
             source_ref=str(node.get("source_ref", "")),
         )
     return sectors, theses, valuations
+
+
+def _fetch_equity_fundamentals(
+    snapshot: PortfolioSnapshot,
+    client: SecEdgarClient | None,
+) -> dict[str, FundamentalSummary]:
+    """Fetch SEC EDGAR summaries for equity holdings; fail softly on transient errors."""
+    if client is None:
+        return {}
+    ref_day = snapshot.as_of.date()
+    summaries: dict[str, FundamentalSummary] = {}
+    for agg in snapshot.aggregated_positions:
+        if agg.asset_type != AssetType.EQUITY:
+            continue
+        sym = agg.symbol.upper()
+        try:
+            summaries[sym] = client.fetch_fundamental_summary(sym, reference_date=ref_day)
+        except Exception:
+            continue
+    return summaries
 
 
 def _cmd_robinhood_readonly_mcp(
@@ -470,13 +517,18 @@ def _cmd_daily_briefing(
     source: str = "auto",
     live_prices: bool | None = None,
     cape_override: Decimal | None = None,
+    knowledge_dir: Path = Path("knowledge"),
+    record_ledger: bool | None = None,
     market_provider: MarketDataProvider | None = None,
     macro_provider: MacroSignalsProvider | None = None,
+    edgar_client: SecEdgarClient | None = None,
     repo: SupabasePortfolioRepository | None = None,
 ) -> int:
     constitution = load_constitution(config_path)
     active = set(constitution.confirmed_baseline.active_brokers)
     active_repo = repo if repo is not None else _build_supabase_repo()
+    store = KnowledgeStore(knowledge_dir)
+    should_record_ledger = (not dry_run) if record_ledger is None else record_ledger
 
     snapshot: PortfolioSnapshot | None = None
     snapshot_id: int | None = None
@@ -562,6 +614,7 @@ def _cmd_daily_briefing(
         portfolio_symbols=portfolio_syms,
         provider=diag_provider,
         as_of=snapshot.as_of,
+        calibration=constitution.engine_calibration,
     )
 
     dca_plan = None
@@ -587,6 +640,14 @@ def _cmd_daily_briefing(
         )
         rebalance_report = check_rebalance_5_25(snapshot, constitution)
 
+    active_edgar = (
+        edgar_client
+        if edgar_client is not None
+        else (SecEdgarClient() if use_live_prices else None)
+    )
+    fundamentals_by_symbol = _fetch_equity_fundamentals(snapshot, active_edgar)
+    overrides = store.load_overrides()
+
     pdi_result = evaluate_portfolio_decisions(
         snapshot,
         constitution,
@@ -594,9 +655,50 @@ def _cmd_daily_briefing(
         valuations=valuations,
         sector_by_symbol=sectors,
         diagnostics=diagnostics,
+        fundamentals_by_symbol=fundamentals_by_symbol or None,
+        overrides=overrides,
     )
     if active_repo is not None and snapshot_id is not None and pdi_result.recommendations:
         active_repo.save_recommendations(snapshot_id, pdi_result.recommendations)
+
+    if should_record_ledger and pdi_result.recommendations and not pdi_result.blocked_by_dq:
+        diag_by_sym = {d.symbol.upper(): d for d in diagnostics.diagnostics}
+        bench_sym = (
+            constitution.allocation_strategy.shield_deployment.benchmark_symbol
+            if constitution.allocation_strategy is not None
+            else "VOO"
+        )
+        bench_diag = diag_by_sym.get(bench_sym.upper())
+        bench_price = bench_diag.valuation.current_price if bench_diag is not None else None
+        as_of_d = snapshot.as_of.date()
+        ledger_entries = [
+            RecommendationLedgerEntry(
+                rec_id=f"{as_of_d.isoformat()}:{rec.symbol.upper()}",
+                as_of_date=as_of_d,
+                symbol=rec.symbol.upper(),
+                action=rec.action.value,
+                resolution_priority=rec.resolution_priority.value,
+                rule_code=rec.rule_code,
+                price_at_rec=rec.current_price,
+                benchmark_symbol=bench_sym.upper(),
+                benchmark_price_at_rec=bench_price,
+                margin_of_safety_pct=rec.margin_of_safety_pct,
+                valuation_regime=(
+                    diag_by_sym[rec.symbol.upper()].valuation.valuation_regime.value
+                    if rec.symbol.upper() in diag_by_sym
+                    else ""
+                ),
+                technical_regime=(
+                    diag_by_sym[rec.symbol.upper()].technicals.technical_regime.value
+                    if rec.symbol.upper() in diag_by_sym
+                    else ""
+                ),
+                confidence=rec.confidence.value,
+                conflict_note=rec.conflict_resolution_note,
+            )
+            for rec in pdi_result.recommendations
+        ]
+        store.append_recommendations(ledger_entries)
 
     previous_nlv: Decimal | None = None
     previous_as_of: datetime | None = None
@@ -628,12 +730,21 @@ def _cmd_daily_briefing(
             ]
 
     if not deferred_decisions:
-        local_journal = JsonlDecisionJournal()
+        ledger_logs = store.load_decision_logs()
+        legacy_logs = JsonlDecisionJournal().list_all()
+        combined_logs = ledger_logs or legacy_logs
         deferred_decisions = [
             d
-            for d in reversed(local_journal.list_all())
+            for d in reversed(combined_logs)
             if d.decision_state == DecisionState.DEFERRED_WITH_REMINDER
         ][:5]
+
+    knowledge_context = build_knowledge_context(
+        store,
+        pdi_result,
+        constitution,
+        as_of_date=snapshot.as_of.date(),
+    )
 
     briefing = generate_daily_briefing(
         snapshot,
@@ -645,6 +756,7 @@ def _cmd_daily_briefing(
         previous_nlv=previous_nlv,
         previous_as_of=previous_as_of,
         deferred_decisions=deferred_decisions,
+        knowledge_context=knowledge_context,
     )
 
     email_sent = send_briefing_email(briefing, EmailConfig.from_env(), dry_run=dry_run)
@@ -708,10 +820,23 @@ def _cmd_daily_briefing(
                         "symbol": r.symbol,
                         "action": r.action.value,
                         "priority": r.resolution_priority.value,
+                        "rule_code": r.rule_code,
+                        "fundamentals_status": r.fundamentals_status.value,
+                        "assumptions_stale": r.assumptions_stale,
+                        "active_override_id": r.active_override_id,
                         "weight_pct": str(r.portfolio_weight_pct),
                         "conflict_note": r.conflict_resolution_note,
                     }
                     for r in pdi_result.recommendations
+                ],
+                "review_triggers": [t.message for t in knowledge_context.review_triggers],
+                "active_overrides": [
+                    {
+                        "override_id": ov.override_id,
+                        "symbol": ov.symbol,
+                        "days_remaining": ov.days_remaining,
+                    }
+                    for ov in knowledge_context.active_overrides
                 ],
                 "ips_warnings": pdi_result.ips_warnings,
             },
@@ -762,19 +887,187 @@ def _cmd_record_decision(
     reminder: str | None,
     reason: str | None,
     journal_path: Path,
+    rec_id: str | None = None,
+    rule_code: str | None = None,
+    category: str | None = None,
+    create_override: bool = False,
+    expires_at: date | None = None,
+    max_weight_pct: Decimal | None = None,
+    price_below: Decimal | None = None,
+    price_above: Decimal | None = None,
+    knowledge_dir: Path = Path("knowledge"),
+    config_path: Path = Path("config/investment_constitution.yaml"),
+    as_of_date: date | None = None,
 ) -> int:
+    sym = symbol.upper()
     entry = DecisionLog(
-        symbol=symbol.upper(),
+        symbol=sym,
         decision_state=state,
         recommended_action=recommended_action,
         executed_price=price,
         executed_quantity=quantity,
         reminder_condition=reminder,
         rejection_reason=reason,
+        rec_id=rec_id,
+        rule_code=rule_code,
+        rejection_category=category,
     )
     journal = JsonlDecisionJournal(journal_path)
     journal.append(entry)
-    print(entry.model_dump_json(indent=2))
+
+    created_override: ScopedOverride | None = None
+    if create_override:
+        if expires_at is None:
+            raise ValueError("--create-override requires --expires-at YYYY-MM-DD.")
+        suppressed = [recommended_action] if recommended_action.strip() else ["Trim"]
+        created_date = as_of_date or date.today()
+        constitution = load_constitution(config_path)
+        max_ttl = constitution.engine_calibration.max_override_ttl_days
+        store = KnowledgeStore(knowledge_dir)
+        existing = store.load_overrides()
+        ovr_id = f"OVR-{created_date.strftime('%Y%m%d')}-{len(existing) + 1:03d}"
+        override = ScopedOverride(
+            id=ovr_id,
+            symbol=sym,
+            scope=OverrideScope.PDI_ACTION,
+            suppressed_actions=suppressed,
+            rule_code=rule_code or "",
+            reason=(reason or reminder or f"User override for {sym}").strip(),
+            rejection_category=RejectionCategory(category) if category else RejectionCategory.OTHER,
+            decision_log_ref=rec_id or f"{created_date.isoformat()}:{sym}",
+            created_at=created_date,
+            expires_at=expires_at,
+            invalidation_triggers=InvalidationTriggers(
+                max_weight_pct=max_weight_pct,
+                price_below=price_below,
+                price_above=price_above,
+                require_fundamentals_healthy=True,
+            ),
+        )
+        store.append_override(override, max_ttl_days=max_ttl)
+        created_override = override
+
+    payload: dict[str, Any] = json.loads(entry.model_dump_json())
+    if created_override is not None:
+        payload["created_override"] = json.loads(created_override.model_dump_json())
+    print(json.dumps(payload, indent=2, ensure_ascii=False))
+    return 0
+
+
+def _cmd_simulate_goal(
+    *,
+    config_path: Path,
+    samples_dir: Path,
+    source: str,
+    initial_capital: Decimal | None,
+    target_usd: Decimal,
+    horizon_years: int,
+    monthly_dca: Decimal | None,
+    step_up_pct: Decimal,
+    output_format: str,
+) -> int:
+    constitution = load_constitution(config_path)
+    dca_amt = (
+        monthly_dca
+        if monthly_dca is not None
+        else (constitution.get_parameter_decimal("dca_amount_usd") or Decimal("1300"))
+    )
+    warnings: list[str] = []
+    if initial_capital is not None:
+        active_cap = initial_capital
+        cap_label = f"${initial_capital:,.0f}（手动指定基线）"
+    else:
+        snapshot = _resolve_snapshot_for_cli(
+            constitution=constitution,
+            samples_dir=samples_dir,
+            source=source,
+        )
+        active_cap = snapshot.net_liquidation_value
+        brokers_str = "+".join(sorted(constitution.confirmed_baseline.active_brokers))
+        cap_label = f"${active_cap:,.0f}（当前 {brokers_str} 快照）"
+        missing_brokers = sorted(
+            set(constitution.confirmed_baseline.brokers)
+            - set(constitution.confirmed_baseline.active_brokers)
+        )
+        if missing_brokers:
+            warnings.append(
+                f"当前快照仅包含活跃券商 ({brokers_str})，尚未合并 "
+                f"{', '.join(missing_brokers)}；导入完整快照后请重跑 simulate-goal 校准缺口。"
+            )
+
+    report = simulate_retirement_goal(
+        active_initial_capital_usd=active_cap,
+        active_initial_capital_label=cap_label,
+        monthly_contribution_usd=dca_amt,
+        target_usd=target_usd,
+        horizon_years=horizon_years,
+        contribution_step_up_pct=step_up_pct,
+        warnings=warnings,
+    )
+    if output_format == "json":
+        print(report.model_dump_json(indent=2))
+    else:
+        print(format_goal_simulation_markdown(report))
+    return 0
+
+
+def _cmd_knowledge_status(
+    *,
+    knowledge_dir: Path,
+    config_path: Path,
+    as_of_date: date | None,
+    output_format: str,
+) -> int:
+    constitution = load_constitution(config_path)
+    store = KnowledgeStore(knowledge_dir)
+    summary = get_knowledge_status(store, constitution, as_of_date=as_of_date)
+    if output_format == "json":
+        print(summary.model_dump_json(indent=2))
+    else:
+        print(format_knowledge_status_markdown(summary))
+    return 0
+
+
+def _cmd_review_outcomes(
+    *,
+    knowledge_dir: Path,
+    config_path: Path,
+    as_of_date: date | None,
+    offline: bool,
+    output_format: str,
+    market_provider: MarketDataProvider | None = None,
+) -> int:
+    constitution = load_constitution(config_path)
+    store = KnowledgeStore(knowledge_dir)
+    created = evaluate_outcomes(
+        store,
+        constitution,
+        market_provider=market_provider,
+        as_of_date=as_of_date,
+        offline=offline,
+    )
+    if output_format == "json":
+        print(json.dumps([r.model_dump(mode="json") for r in created], indent=2))
+    else:
+        total = len(store.load_outcomes())
+        print(format_outcomes_markdown(created, total_count=total))
+    return 0
+
+
+def _cmd_detect_patterns(
+    *,
+    knowledge_dir: Path,
+    config_path: Path,
+    as_of_date: date | None,
+    output_format: str,
+) -> int:
+    constitution = load_constitution(config_path)
+    store = KnowledgeStore(knowledge_dir)
+    report = detect_patterns(store, constitution, as_of_date=as_of_date)
+    if output_format == "json":
+        print(report.model_dump_json(indent=2))
+    else:
+        print(format_patterns_markdown(report))
     return 0
 
 
@@ -905,6 +1198,18 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Optional explicit Shiller CAPE override for ECY calculation.",
     )
+    brief_parser.add_argument(
+        "--knowledge-dir",
+        type=Path,
+        default=Path("knowledge"),
+        help="Path to lean Compound Knowledge directory.",
+    )
+    brief_parser.add_argument(
+        "--record-ledger",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Append deduplicated recommendations to knowledge/ledger/recommendations.jsonl.",
+    )
 
     chal_parser = subparsers.add_parser(
         "pre-trade-challenge", help="Run PRD §4.3 Pre-Trade Challenge"
@@ -937,10 +1242,91 @@ def build_parser() -> argparse.ArgumentParser:
     dec_parser.add_argument("--quantity", type=Decimal, default=None)
     dec_parser.add_argument("--reminder", default=None)
     dec_parser.add_argument("--reason", default=None)
+    dec_parser.add_argument("--rec-id", default=None)
+    dec_parser.add_argument("--rule-code", default=None)
+    dec_parser.add_argument(
+        "--category",
+        choices=[c.value for c in RejectionCategory],
+        default=None,
+    )
+    dec_parser.add_argument("--create-override", action="store_true")
+    dec_parser.add_argument("--expires-at", type=date.fromisoformat, default=None)
+    dec_parser.add_argument("--max-weight-pct", type=Decimal, default=None)
+    dec_parser.add_argument("--price-below", type=Decimal, default=None)
+    dec_parser.add_argument("--price-above", type=Decimal, default=None)
+    dec_parser.add_argument("--knowledge-dir", type=Path, default=Path("knowledge"))
+    dec_parser.add_argument(
+        "--config",
+        type=Path,
+        default=Path("config/investment_constitution.yaml"),
+    )
+    dec_parser.add_argument("--as-of", type=date.fromisoformat, default=None)
     dec_parser.add_argument(
         "--journal",
         type=Path,
-        default=Path("data/imports/decision_logs.jsonl"),
+        default=Path("knowledge/ledger/decision_logs.jsonl"),
+    )
+
+    goal_p = subparsers.add_parser(
+        "simulate-goal",
+        help="Simulate 15-year $2M retirement goal trajectory and 3-lever sensitivity (PRD v1.5).",
+    )
+    goal_p.add_argument("--config", type=Path, default=Path("config/investment_constitution.yaml"))
+    goal_p.add_argument("--samples-dir", type=Path, default=Path("data/samples"))
+    goal_p.add_argument("--source", choices=["auto", "csv", "supabase"], default="auto")
+    goal_p.add_argument("--initial-capital", type=Decimal, default=None)
+    goal_p.add_argument("--target", type=Decimal, default=Decimal("2000000"))
+    goal_p.add_argument("--years", type=int, default=15)
+    goal_p.add_argument("--monthly-dca", type=Decimal, default=None)
+    goal_p.add_argument("--step-up-pct", type=Decimal, default=Decimal("8.0"))
+    goal_p.add_argument(
+        "--format",
+        choices=["markdown", "json"],
+        default="markdown",
+        dest="output_format",
+    )
+
+    ks_p = subparsers.add_parser(
+        "knowledge-status",
+        help="Inspect Compound Knowledge health, overrides, and pending review triggers.",
+    )
+    ks_p.add_argument("--knowledge-dir", type=Path, default=Path("knowledge"))
+    ks_p.add_argument("--config", type=Path, default=Path("config/investment_constitution.yaml"))
+    ks_p.add_argument("--as-of", type=date.fromisoformat, default=None)
+    ks_p.add_argument(
+        "--format",
+        choices=["markdown", "json"],
+        default="markdown",
+        dest="output_format",
+    )
+
+    ro_p = subparsers.add_parser(
+        "review-outcomes",
+        help="Backfill 30/90/180-day quantitative attribution for historical recommendations.",
+    )
+    ro_p.add_argument("--knowledge-dir", type=Path, default=Path("knowledge"))
+    ro_p.add_argument("--config", type=Path, default=Path("config/investment_constitution.yaml"))
+    ro_p.add_argument("--as-of", type=date.fromisoformat, default=None)
+    ro_p.add_argument("--offline", action="store_true")
+    ro_p.add_argument(
+        "--format",
+        choices=["markdown", "json"],
+        default="markdown",
+        dest="output_format",
+    )
+
+    dp_p = subparsers.add_parser(
+        "detect-patterns",
+        help="Detect repeated rejections, outcome bias, and weekly co-creation topics.",
+    )
+    dp_p.add_argument("--knowledge-dir", type=Path, default=Path("knowledge"))
+    dp_p.add_argument("--config", type=Path, default=Path("config/investment_constitution.yaml"))
+    dp_p.add_argument("--as-of", type=date.fromisoformat, default=None)
+    dp_p.add_argument(
+        "--format",
+        choices=["markdown", "json"],
+        default="markdown",
+        dest="output_format",
     )
 
     diag_p = subparsers.add_parser(
@@ -1504,6 +1890,8 @@ def main(argv: list[str] | None = None) -> int:
             source=args.source,
             live_prices=args.live_prices,
             cape_override=args.cape,
+            knowledge_dir=args.knowledge_dir,
+            record_ledger=args.record_ledger,
         )
     if args.command == "pre-trade-challenge":
         return _cmd_pre_trade_challenge(
@@ -1523,6 +1911,51 @@ def main(argv: list[str] | None = None) -> int:
             reminder=args.reminder,
             reason=args.reason,
             journal_path=args.journal,
+            rec_id=args.rec_id,
+            rule_code=args.rule_code,
+            category=args.category,
+            create_override=args.create_override,
+            expires_at=args.expires_at,
+            max_weight_pct=args.max_weight_pct,
+            price_below=args.price_below,
+            price_above=args.price_above,
+            knowledge_dir=args.knowledge_dir,
+            config_path=args.config,
+            as_of_date=args.as_of,
+        )
+    if args.command == "simulate-goal":
+        return _cmd_simulate_goal(
+            config_path=args.config,
+            samples_dir=args.samples_dir,
+            source=args.source,
+            initial_capital=args.initial_capital,
+            target_usd=args.target,
+            horizon_years=args.years,
+            monthly_dca=args.monthly_dca,
+            step_up_pct=args.step_up_pct,
+            output_format=args.output_format,
+        )
+    if args.command == "knowledge-status":
+        return _cmd_knowledge_status(
+            knowledge_dir=args.knowledge_dir,
+            config_path=args.config,
+            as_of_date=args.as_of,
+            output_format=args.output_format,
+        )
+    if args.command == "review-outcomes":
+        return _cmd_review_outcomes(
+            knowledge_dir=args.knowledge_dir,
+            config_path=args.config,
+            as_of_date=args.as_of,
+            offline=args.offline,
+            output_format=args.output_format,
+        )
+    if args.command == "detect-patterns":
+        return _cmd_detect_patterns(
+            knowledge_dir=args.knowledge_dir,
+            config_path=args.config,
+            as_of_date=args.as_of,
+            output_format=args.output_format,
         )
     if args.command == "diagnose":
         return _cmd_diagnose(

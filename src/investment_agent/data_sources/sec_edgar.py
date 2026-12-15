@@ -8,7 +8,7 @@ from decimal import Decimal
 from typing import Any
 
 import httpx
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 _DEFAULT_USER_AGENT = "PersonalInvestmentAgent/0.1 (contact@example.com)"
 _SEC_TICKERS_URL = "https://www.sec.gov/files/company_tickers.json"
@@ -33,6 +33,9 @@ class FundamentalSummary(BaseModel):
     filed_date: date | None = None
     source: str = "sec_edgar"
     stale: bool = False
+    recent_quarterly_fcf: list[Decimal] = Field(default_factory=list)
+    consecutive_negative_fcf_quarters: int = 0
+    hard_red_flags: list[str] = Field(default_factory=list)
 
 
 def _latest_usd_fact(
@@ -64,6 +67,79 @@ def _latest_usd_fact(
     return best
 
 
+def _extract_quarterly_series(
+    us_gaap: dict[str, Any],
+    concepts: list[str],
+) -> dict[date, Decimal]:
+    """Extract standalone quarterly USD amounts keyed by fiscal period end date."""
+    direct_q: dict[date, tuple[date, Decimal]] = {}
+    ytd_by_start: dict[date, dict[date, tuple[date, Decimal]]] = {}
+    fallback_by_end: dict[date, tuple[date, Decimal]] = {}
+
+    for concept in concepts:
+        node = us_gaap.get(concept)
+        if not isinstance(node, dict):
+            continue
+        for item in node.get("units", {}).get("USD", []):
+            if item.get("form") not in {"10-K", "10-Q"} or item.get("val") is None:
+                continue
+            raw_end = item.get("end")
+            if not raw_end:
+                continue
+            try:
+                end_dt = date.fromisoformat(str(raw_end)[:10])
+                filed_dt = (
+                    date.fromisoformat(str(item["filed"])[:10]) if item.get("filed") else end_dt
+                )
+                val = Decimal(str(item["val"]))
+            except (ValueError, TypeError):
+                continue
+
+            prev_fb = fallback_by_end.get(end_dt)
+            if prev_fb is None or filed_dt > prev_fb[0]:
+                fallback_by_end[end_dt] = (filed_dt, val)
+
+            raw_start = item.get("start")
+            if not raw_start:
+                continue
+            try:
+                start_dt = date.fromisoformat(str(raw_start)[:10])
+            except ValueError:
+                continue
+
+            dur_days = (end_dt - start_dt).days
+            if 60 <= dur_days <= 115:
+                prev_q = direct_q.get(end_dt)
+                if prev_q is None or filed_dt > prev_q[0]:
+                    direct_q[end_dt] = (filed_dt, val)
+            elif 120 <= dur_days <= 395:
+                grp = ytd_by_start.setdefault(start_dt, {})
+                prev_ytd = grp.get(end_dt)
+                if prev_ytd is None or filed_dt > prev_ytd[0]:
+                    grp[end_dt] = (filed_dt, val)
+
+    quarterly: dict[date, Decimal] = {end_dt: val for end_dt, (_, val) in direct_q.items()}
+
+    # Derive standalone quarters from YTD entries when direct single-quarter rows omit them
+    for start_dt, ends_map in ytd_by_start.items():
+        # Include any direct Q1 (~90d) sharing the same fiscal start date
+        combined: dict[date, Decimal] = {end_dt: val for end_dt, (_, val) in ends_map.items()}
+        for end_dt, (_, val) in direct_q.items():
+            if 60 <= (end_dt - start_dt).days <= 115:
+                combined.setdefault(end_dt, val)
+        sorted_ends = sorted(combined.keys())
+        for idx in range(1, len(sorted_ends)):
+            prev_end = sorted_ends[idx - 1]
+            curr_end = sorted_ends[idx]
+            if 60 <= (curr_end - prev_end).days <= 115 and curr_end not in quarterly:
+                quarterly[curr_end] = combined[curr_end] - combined[prev_end]
+
+    if quarterly:
+        return quarterly
+    # Simplified payloads without start dates
+    return {end_dt: val for end_dt, (_, val) in fallback_by_end.items()}
+
+
 def parse_company_facts(
     symbol: str,
     facts_payload: dict[str, Any],
@@ -76,16 +152,21 @@ def parse_company_facts(
     us_gaap = facts_payload.get("facts", {}).get("us-gaap", {})
     dei = facts_payload.get("facts", {}).get("dei", {})
 
-    rev, rev_end, rev_form, rev_filed = _latest_usd_fact(
-        us_gaap,
-        ["RevenueFromContractWithCustomerExcludingAssessedTax", "Revenues", "SalesRevenueNet"],
-    )
+    rev_concepts = [
+        "RevenueFromContractWithCustomerExcludingAssessedTax",
+        "Revenues",
+        "SalesRevenueNet",
+    ]
+    ocf_concepts = ["NetCashProvidedByUsedInOperatingActivities"]
+    capex_concepts = [
+        "PaymentsToAcquirePropertyPlantAndEquipment",
+        "CapitalExpendituresIncurredButNotYetPaid",
+    ]
+
+    rev, rev_end, rev_form, rev_filed = _latest_usd_fact(us_gaap, rev_concepts)
     ni, ni_end, ni_form, ni_filed = _latest_usd_fact(us_gaap, ["NetIncomeLoss"])
-    ocf, _, _, _ = _latest_usd_fact(us_gaap, ["NetCashProvidedByUsedInOperatingActivities"])
-    capex, _, _, _ = _latest_usd_fact(
-        us_gaap,
-        ["PaymentsToAcquirePropertyPlantAndEquipment", "CapitalExpendituresIncurredButNotYetPaid"],
-    )
+    ocf, _, _, _ = _latest_usd_fact(us_gaap, ocf_concepts)
+    capex, _, _, _ = _latest_usd_fact(us_gaap, capex_concepts)
     cash, _, _, _ = _latest_usd_fact(
         us_gaap,
         [
@@ -106,6 +187,24 @@ def parse_company_facts(
     fiscal_end = rev_end or ni_end
     filing_form = rev_form or ni_form
     filed_date = rev_filed or ni_filed
+
+    # Quarterly FCF red-flag detection (Code Audit #3)
+    ocf_q = _extract_quarterly_series(us_gaap, ocf_concepts)
+    capex_q = _extract_quarterly_series(us_gaap, capex_concepts)
+    common_ends = sorted(set(ocf_q.keys()) & set(capex_q.keys()), reverse=True)[:4]
+    recent_q_fcf = [ocf_q[dt] - abs(capex_q[dt]) for dt in common_ends]
+    consec_neg = 0
+    for q_fcf in recent_q_fcf:
+        if q_fcf < Decimal("0"):
+            consec_neg += 1
+        else:
+            break
+    hard_red_flags: list[str] = []
+    if consec_neg >= 2:
+        vals_str = ", ".join(f"${v:,.0f}" for v in recent_q_fcf[:consec_neg])
+        hard_red_flags.append(
+            f"Free cash flow negative for {consec_neg} consecutive quarters ({vals_str})"
+        )
 
     ref = reference_date or date.today()
     is_stale = True
@@ -128,6 +227,9 @@ def parse_company_facts(
         filed_date=filed_date,
         source="sec_edgar",
         stale=is_stale,
+        recent_quarterly_fcf=recent_q_fcf,
+        consecutive_negative_fcf_quarters=consec_neg,
+        hard_red_flags=hard_red_flags,
     )
 
 

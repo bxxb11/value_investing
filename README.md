@@ -25,6 +25,10 @@ A deterministic, recommend-only personal investment decision and portfolio manag
 - **Step A Allocation & Scheme 5+3 Fusion (Multi-Sleeve Routing + Tri-Factor SGOV Shield)**:
   - Zero-sell underweight Core ETF monthly DCA routing (`VOO / QQQM / SCHD / VXUS`) + `5/25` threshold rebalancing (`route-dca`, `check-rebalance`, `set-allocation`).
   - Live Macro Tri-Factor Thermometer (`macro-shield`, wired into `route-dca` & `daily-briefing`) monitoring FRED `BAA10Y` credit spread, live/Shiller `ECY` (`1/PE - DFII10`), `^VIX`, and `VOO` ATH drawdown to trigger T1 (40%) / T2 (55%) SGOV crisis deployment into underweight Core ETFs and gate SGOV refill until calm recovery (`DD > -5%` & `BAA10Y < 2.6%`).
+- **PRD v1.5 Goal Tracker, P2 SEC Vigil & Lean Compound Knowledge**:
+  - 15-year `$2M` monthly-compounding projection & 3-lever sensitivity (`simulate-goal`).
+  - P2 120-day / SEC EDGAR quarterly FCF vigil, 30-day broker snapshot observation mode, and [`docs/known_limitations.md`](docs/known_limitations.md).
+  - Lean Compound Knowledge (`knowledge/`): `overrides.yaml`, `ledger/`, `outcomes.jsonl`, `dossiers/`, `lessons/`, `industries/`, and companion skills [`skill/industry/SKILL.md`](skill/industry/SKILL.md) & [`skill/retrospective/SKILL.md`](skill/retrospective/SKILL.md).
 
 ## Quickstart
 
@@ -32,9 +36,14 @@ A deterministic, recommend-only personal investment decision and portfolio manag
 uv sync
 uv run python -m investment_agent validate-constitution
 uv run python -m investment_agent demo
+uv run python -m investment_agent simulate-goal
 uv run python -m investment_agent macro-shield
 uv run python -m investment_agent route-dca
 uv run python -m investment_agent daily-briefing --dry-run
+uv run python -m investment_agent knowledge-status
+uv run python -m investment_agent review-outcomes --offline
+uv run python -m investment_agent detect-patterns
+uv run python -m investment_agent record-decision --help
 uv run python -m investment_agent sync-robinhood --help
 uv run python -m investment_agent serve        # FastAPI REST API on http://127.0.0.1:8000 (/docs)
 uv run python -m investment_agent dashboard    # Streamlit Dashboard on http://127.0.0.1:8501 (auto-starts API)

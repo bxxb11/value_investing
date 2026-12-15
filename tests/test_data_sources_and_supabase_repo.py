@@ -319,3 +319,90 @@ def test_refresh_snapshot_flags_stale_price() -> None:
     )
     assert stale_refreshed.dq_report.passed is False
     assert any(i.code == "PRICE_STALE" for i in stale_refreshed.dq_report.critical_issues)
+
+
+def test_parse_sec_edgar_company_facts_detects_consecutive_negative_fcf_with_ytd() -> None:
+    payload = {
+        "facts": {
+            "us-gaap": {
+                "RevenueFromContractWithCustomerExcludingAssessedTax": {
+                    "units": {
+                        "USD": [
+                            {
+                                "form": "10-Q",
+                                "start": "2026-07-01",
+                                "end": "2026-09-30",
+                                "filed": "2026-11-01",
+                                "val": 500000000,
+                            }
+                        ]
+                    }
+                },
+                "NetCashProvidedByUsedInOperatingActivities": {
+                    "units": {
+                        "USD": [
+                            {
+                                "form": "10-Q",
+                                "start": "2026-01-01",
+                                "end": "2026-03-31",
+                                "filed": "2026-05-01",
+                                "val": 120,
+                            },
+                            {
+                                "form": "10-Q",
+                                "start": "2026-01-01",
+                                "end": "2026-06-30",
+                                "filed": "2026-08-01",
+                                "val": 100,
+                            },
+                            {
+                                "form": "10-Q",
+                                "start": "2026-01-01",
+                                "end": "2026-09-30",
+                                "filed": "2026-11-01",
+                                "val": 80,
+                            },
+                        ]
+                    }
+                },
+                "PaymentsToAcquirePropertyPlantAndEquipment": {
+                    "units": {
+                        "USD": [
+                            {
+                                "form": "10-Q",
+                                "start": "2026-01-01",
+                                "end": "2026-03-31",
+                                "filed": "2026-05-01",
+                                "val": 20,
+                            },
+                            {
+                                "form": "10-Q",
+                                "start": "2026-01-01",
+                                "end": "2026-06-30",
+                                "filed": "2026-08-01",
+                                "val": 50,
+                            },
+                            {
+                                "form": "10-Q",
+                                "start": "2026-01-01",
+                                "end": "2026-09-30",
+                                "filed": "2026-11-01",
+                                "val": 70,
+                            },
+                        ]
+                    }
+                },
+            }
+        }
+    }
+    summary = parse_company_facts(
+        "TEST",
+        payload,
+        cik="0000000001",
+        reference_date=date(2026, 11, 27),
+    )
+    # Q1 FCF = 120-20 = +100; Q2 standalone FCF = -20-30 = -50; Q3 standalone FCF = -20-20 = -40
+    assert summary.recent_quarterly_fcf == [Decimal("-40"), Decimal("-50"), Decimal("100")]
+    assert summary.consecutive_negative_fcf_quarters == 2
+    assert len(summary.hard_red_flags) == 1
+    assert "2 consecutive quarters" in summary.hard_red_flags[0]

@@ -37,7 +37,7 @@ jobs:
           FMP_API_KEY: ${{ secrets.FMP_API_KEY }}
         run: |
           if [ "${{ github.event.inputs.dry_run }}" != "true" ] && [ -n "$BRIEFING_EMAIL_TO" ]; then
-            uv run python -m investment_agent daily-briefing --source auto
+            uv run python -m investment_agent daily-briefing --source auto --no-record-ledger
           else
-            uv run python -m investment_agent daily-briefing --source auto --dry-run
+            uv run python -m investment_agent daily-briefing --source auto --no-record-ledger --dry-run
           fi

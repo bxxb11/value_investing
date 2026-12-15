@@ -30,6 +30,9 @@ class DecisionLog(BaseModel):
     reminder_condition: str | None = None
     rejection_reason: str | None = None
     pre_trade_challenge_notes: str = ""
+    rec_id: str | None = None
+    rule_code: str | None = None
+    rejection_category: str | None = None
     created_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
 
     @model_validator(mode="after")

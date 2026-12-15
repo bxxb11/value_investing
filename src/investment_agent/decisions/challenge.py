@@ -20,6 +20,7 @@ class PreTradeChallenge(BaseModel):
     valuation_summary: str
     ips_alignment_notes: list[str] = Field(default_factory=list)
     questions: list[str] = Field(default_factory=list)
+    feynman_check: list[str] = Field(default_factory=list)
 
 
 def generate_pre_trade_challenge(
@@ -31,7 +32,7 @@ def generate_pre_trade_challenge(
     valuation: ValuationAnchor | None = None,
     thesis: ThesisRecord | None = None,
 ) -> PreTradeChallenge:
-    """Build the 5 PRD §4.3 Pre-Trade Challenge checks grounded in current portfolio state."""
+    """Build the 5 PRD §4.3 Pre-Trade Challenge checks plus PRD v1.5 Feynman Check."""
     sym = symbol.strip().upper()
     current_weight = Decimal("0.00")
     current_price = None
@@ -89,6 +90,17 @@ def generate_pre_trade_challenge(
         ),
     ]
 
+    feynman_check = [
+        (
+            f"费曼自述关 A（商业模式）：用你自己的大白话写清 {sym} 到底靠什么赚钱、客户为何持续付钱"
+            "（严禁直接复制 AI 研报摘要）。"
+        ),
+        (
+            "费曼自述关 B（一票否决条件）：写下 3 条触发即卖出的量化 Kill Criteria，"
+            "并在建仓后跨 2 个财报季追踪假设兑现度。"
+        ),
+    ]
+
     return PreTradeChallenge(
         symbol=sym,
         proposed_action=proposed_action,
@@ -96,4 +108,5 @@ def generate_pre_trade_challenge(
         valuation_summary=val_summary,
         ips_alignment_notes=ips_notes,
         questions=questions,
+        feynman_check=feynman_check,
     )

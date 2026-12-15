@@ -43,19 +43,21 @@ Never just output the report as chat text — always produce a downloadable file
 
 ---
 
-## The Pipeline (8 Steps)
+## The Pipeline (Step 0 Recall + 8 Analytical Steps + Step 9 Compound)
 
 Two entry paths depending on user request:
 
 ```
-PATH A (Bottom-Up):          PATH B (Top-Down):
+         Step 0: Targeted Recall (knowledge/dossiers/<TICKER>.md + active lessons + ledger)
+                   │
+PATH A (Bottom-Up):┴         PATH B (Top-Down / Industry-First):
 "Analyze AAPL"               "Companies from nuclear report"
 "Find undervalued stocks"     "Best picks in cybersecurity"
         │                              │
     Step 1A:                    ┌──────┴──────┐
     Quantitative Screen         │ CALL        │
-        │                       │ industry-   │
-        │                       │ research-v2 │
+        │                       │ skill/      │
+        │                       │ industry    │
         │                       └──────┬──────┘
         │                         Step 1B:
         │                         Filter candidates
@@ -76,12 +78,23 @@ PATH A (Bottom-Up):          PATH B (Top-Down):
                    │
               Step 6: Contrarian Edge
                    │
-              Step 7: Portfolio Construction
+              Step 7: Portfolio Construction (incl. Feynman Check)
                    │
-              Step 8: Thesis & Memo
+              Step 8: Thesis & Memo (.docx)
                    │
-              .docx Output
+              Step 9: Compound & Record (knowledge/dossiers/<TICKER>.md + 5-Card Checkup + draft lessons)
 ```
+
+---
+
+## Step 0: Targeted Recall (Anti-Bloat Guardrail)
+
+Before starting Step 1/2, **NEVER scan the entire `knowledge/` directory**. Strictly load only targeted context:
+1. **Ticker Dossier (`knowledge/dossiers/<TICKER>.md`)**: If present, read the 1-line thesis, 5-Card Traffic-Light status, open `watching`/`holding` assumptions (2-quarter tracker), Kill Criteria, and prior valuation anchors. Focus the new analysis on **incremental delta since `last_reviewed`**.
+2. **Active Relevant Lessons (`knowledge/lessons/*.md`)**: Load at most **5** cards where `status: active`, `confidence` is `medium` or `high`, and `applies_to_tags` matches the ticker's sector/tags.
+3. **Decision & Outcome History**: Check `knowledge/ledger/decision_logs.jsonl`, `outcomes.jsonl`, and `overrides.yaml` for prior entries matching `<TICKER>` to avoid repeating past biases.
+4. **Industry Context (`knowledge/industries/*.md`)**: If linked via `industry_slug`, read the sector profit pool & industry Kill Criteria.
+5. If no dossier exists, mark `"First Dossier"` and proceed cleanly through Steps 1–8.
 
 ---
 
@@ -628,6 +641,20 @@ Use the same citation system as industry-research-v2:
 
 ---
 
+## Step 9: Compound & Record (Post-Memo Knowledge Sedimentation)
+
+After saving the `.docx` memo (or completing an incremental review):
+1. **Create/Update `knowledge/dossiers/<TICKER>.md`** using `knowledge/dossiers/_template.md`:
+   - Refresh frontmatter `valuation_anchors`, `status`, `last_reviewed`, and `next_review_after` (`<= 120` days).
+   - Fill the **5-Card Traffic-Light Summary** (`🟢 / 🟡 / 🔴`: Profit Engine, Moat, Balance Sheet Cushion, Odds & Valuation Anchor, Kill Criteria) in plain language.
+   - Update the **2-Quarter Earnings Assumption Tracker** (`Q+1` / `Q+2` operating execution vs broad sector ETF).
+   - Append a dated bullet at the top of the Incremental Evolution Log (changes only; never duplicate boilerplate).
+2. **Feynman Check (Mandatory Before Initiating Satellite Positions)**: Require the user to write in their own words (no AI copy-paste) the business model and 3 quantifiable Kill Criteria before initiating capital.
+3. **Draft Cross-Ticker Lessons**: If the research exposed a reusable blind spot or sector trap, write a `status: draft` card in `knowledge/lessons/<slug>.md` using `knowledge/lessons/_template.md`.
+4. **Hard Red Line**: Single-ticker research MUST NEVER silently edit `config/investment_constitution.yaml` or core Skill rules. Rule adjustments belong exclusively in `skill/retrospective/SKILL.md` Markdown proposals.
+
+---
+
 ## Quality Assurance
 
 After generating the .docx memo, verify:
@@ -639,6 +666,7 @@ After generating the .docx memo, verify:
 5. **Citation coverage**: Key claims have sources with confidence ratings
 6. **Risk balance**: Report is not one-sided — risks are genuinely considered
 7. **Earnings quality warning**: If Grade D/F, warning is prominently displayed
+8. **Compound sedimentation**: `knowledge/dossiers/<TICKER>.md` (5-Card Checkup + 2-Quarter tracker) updated without mutating constitution YAML
 
 ---
 

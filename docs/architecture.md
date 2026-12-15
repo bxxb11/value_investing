@@ -15,7 +15,17 @@ Reference: [Personal Investment Agent — 产品需求文档 (PRD) v1.2](https:/
    - `skill/` contains the intact Value Investing Agent Team research framework (`SKILL.md` + `references/`).
    - Used for deep-dive moat, earnings quality, capital allocation, multi-method valuation, contrarian edge, and investment memo workflows.
 4. **Scheduled Automation & Email Briefing (Phase 2)**
-   - GitHub Actions runs CI (`ruff` + `pytest`) today, and will drive the 06:00 PT daily market-close refresh, Data Quality check, and Email/Gmail briefing in Phase 2.
+    - GitHub Actions runs CI (`ruff` + `pytest`), drives the 06:00 PT daily market-close refresh, Data Quality check, and read-only Email/Gmail briefing (`--no-record-ledger`), and provides manual `workflow_dispatch` decision/override recording via `.github/workflows/record_decision.yml`.
+
+## PRD v1.5 Additions (Lean Compound Knowledge & Safeguards)
+
+- **P2 Fundamental Vigil & SEC EDGAR**: Equity positions check `ThesisRecord.last_reviewed` (120-day staleness and latest SEC filing lag cap `Strong Buy -> Accumulate`) and SEC EDGAR quarterly FCF red flags (`>=2` consecutive negative quarters trigger `WATCH` downgrade + 5-card checkup prompt).
+- **Lean Compound Knowledge (`knowledge/`, `src/investment_agent/knowledge/`)**:
+  - `overrides.yaml`: Time-bounded (`TTL <= 180d`) thesis/valuation overrides with mandatory invalidation triggers (never silences P0 or P2 `INVALIDATED`).
+  - `ledger/`, `outcomes.jsonl`, `outcomes.py`, `patterns.py`: Signal ledger, monthly/quarterly outcome grading (`validated` / `falsified` / `missed_upside`), and pattern detection (`detect-patterns`, `knowledge-status`).
+  - `dossiers/`, `lessons/`, `industries/`: Markdown dossiers (5-card traffic-light checkup), Feynman-check lessons, and Industry-First research tracks (`skill/industry/SKILL.md`, `skill/retrospective/SKILL.md`).
+- **Retirement Goal Tracker (`src/investment_agent/goal_tracker/`)**: 15-year monthly-compounding projection and 3-lever sensitivity analysis (`simulate-goal`), plus calibrated thresholds in `engine_calibration` (`config/investment_constitution.yaml`).
+- **30-Day Observation Mode & Known Limitations**: Daily briefing enters observation mode when broker snapshots are >30 days stale, suppressing urgent buy/sell cards. Systematic boundaries (SYS-01 to SYS-05) are tracked in [`docs/known_limitations.md`](known_limitations.md).
 
 ## P0–P4 Deterministic Conflict Resolution Matrix (PRD §4.2)
 

@@ -329,7 +329,7 @@ def _render_macro_dca_tab(api_url: str, source: str, offline: bool) -> None:
 
     # Secondary Macro & Shield KPIs
     k1, k2, k3, k4, k5 = st.columns(5)
-    k1.metric("超额盈利收益率 (ECY)", _fmt_pct(signals.get("ecy_pct")))
+    k1.metric("实际超额盈利收益率 ECY (DFII10)", _fmt_pct(signals.get("ecy_pct")))
     k2.metric("10Y TIPS 实际利率 (DFII10)", _fmt_pct(signals.get("real_10y_yield_pct")))
     k3.metric("收益率曲线 (T10Y2Y)", _fmt_pct(signals.get("t10y2y_spread_pct")))
     shield_actual = _fmt_pct(shield.get("shield_actual_pct"))

@@ -359,24 +359,27 @@ def classify_valuation_regime(
     pe_10y_pct: float | None,
     erp_pct: float | None = None,
     div_yield_5y_pct: float | None = None,
+    undervalued_pe_pct: float = 20.0,
+    overvalued_pe_pct: float = 80.0,
+    overvalued_erp_floor_pct: float = -0.5,
 ) -> ValuationRegime:
     """Classify valuation regime from 5Y/10Y P/E percentiles (with ERP/div-yield sanity check)."""
     pcts = [p for p in (pe_5y_pct, pe_10y_pct) if p is not None]
     if not pcts:
         if div_yield_5y_pct is not None:
-            if div_yield_5y_pct >= 80.0:
+            if div_yield_5y_pct >= overvalued_pe_pct:
                 return ValuationRegime.UNDERVALUED
-            if div_yield_5y_pct <= 20.0:
+            if div_yield_5y_pct <= undervalued_pe_pct:
                 return ValuationRegime.OVERVALUED
             return ValuationRegime.FAIR
         return ValuationRegime.UNKNOWN
 
     avg_pct = mean(pcts)
-    if avg_pct <= 20.0:
+    if avg_pct <= undervalued_pe_pct:
         return ValuationRegime.UNDERVALUED
-    if avg_pct >= 80.0:
+    if avg_pct >= overvalued_pe_pct:
         return ValuationRegime.OVERVALUED
-    if erp_pct is not None and erp_pct < -0.5 and avg_pct >= 70.0:
+    if erp_pct is not None and erp_pct < overvalued_erp_floor_pct and avg_pct >= 70.0:
         return ValuationRegime.OVERVALUED
     return ValuationRegime.FAIR
 

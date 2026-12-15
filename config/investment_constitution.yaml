@@ -228,6 +228,18 @@ allocation_strategy:
           proxy_symbols: ["CASH", "SGOV"]
           dca_eligible: true
 
+engine_calibration:
+  dca_undervalued_multiplier: 1.25
+  dca_neutral_multiplier: 1.00
+  dca_overvalued_multiplier: 0.75
+  valuation_undervalued_pe_pct: 20.0
+  valuation_overvalued_pe_pct: 80.0
+  valuation_overvalued_erp_floor_pct: -0.5
+  p3_strong_buy_pe_5y_pct: 10.0
+  outcome_horizons_days: [30, 90, 180]
+  repeated_rejection_threshold: 2
+  max_override_ttl_days: 180
+
 revision_history:
   - version: "1.0"
     updated_at: "2026-11-27T23:15:00-08:00"

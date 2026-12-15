@@ -87,6 +87,13 @@ def test_p1_single_stock_cap_vetoes_strong_buy() -> None:
     result = evaluate_portfolio_decisions(
         snap,
         constitution,
+        theses={
+            "MSFT": ThesisRecord(
+                symbol="MSFT",
+                status=FundamentalsStatus.HEALTHY,
+                as_of=date(2026, 11, 27),
+            )
+        },
         valuations={
             "MSFT": ValuationAnchor(
                 symbol="MSFT",
@@ -173,3 +180,174 @@ def test_p4_sentiment_never_overrides_p3_valuation() -> None:
     rec = result.recommendations[0]
     assert rec.action == PDIAction.TRIM
     assert rec.resolution_priority == ResolutionPriority.P3
+
+
+def test_p1_single_stock_cap_never_downgrades_p2_exit_review() -> None:
+    """Regression test for Code Audit #1: P1 must inspect post-P2 action, not p3_action."""
+    constitution = load_constitution(Path("config/investment_constitution.yaml"))
+    # Weight = 50 * 400 / 100,000 = 20% > 15% cap; price $400 between Base & Bull (P3=HOLD)
+    snap = _build_test_snapshot(
+        msft_qty=Decimal("50"), msft_price=Decimal("400"), cash_amt=Decimal("80000")
+    )
+    result = evaluate_portfolio_decisions(
+        snap,
+        constitution,
+        theses={"MSFT": ThesisRecord(symbol="MSFT", status=FundamentalsStatus.INVALIDATED)},
+        valuations={
+            "MSFT": ValuationAnchor(
+                symbol="MSFT",
+                bear_value=Decimal("300"),
+                base_value=Decimal("380"),
+                bull_value=Decimal("450"),
+            )
+        },
+        sector_by_symbol={"MSFT": "Technology"},
+    )
+    rec = result.recommendations[0]
+    assert rec.action == PDIAction.EXIT_REVIEW
+    assert rec.resolution_priority == ResolutionPriority.P2
+    assert "thesis invalidated" in rec.conflict_resolution_note
+
+
+def test_p1_veto_conflict_note_reflects_post_p2_capped_action() -> None:
+    constitution = load_constitution(Path("config/investment_constitution.yaml"))
+    # Weight = 20% > 15% cap, price $300 <= bear $350 (P3=Strong Buy),
+    # stale -> P2 caps to Accumulate, then P1 vetoes Accumulate -> Hold.
+    snap = _build_test_snapshot(
+        msft_qty=Decimal("50"), msft_price=Decimal("300"), cash_amt=Decimal("60000")
+    )
+    result = evaluate_portfolio_decisions(
+        snap,
+        constitution,
+        valuations={
+            "MSFT": ValuationAnchor(
+                symbol="MSFT",
+                bear_value=Decimal("350"),
+                base_value=Decimal("450"),
+                bull_value=Decimal("520"),
+                assumptions_stale=True,
+            )
+        },
+    )
+    rec = result.recommendations[0]
+    assert rec.action == PDIAction.HOLD
+    assert rec.resolution_priority == ResolutionPriority.P1
+    assert "downgraded Accumulate to Hold" in rec.conflict_resolution_note
+
+
+def test_p2_missing_or_stale_thesis_caps_equity_strong_buy() -> None:
+    """Code Audit #3: missing/stale ThesisRecord or outdated review blocks Strong Buy."""
+    from investment_agent.data_sources.sec_edgar import FundamentalSummary
+
+    constitution = load_constitution(Path("config/investment_constitution.yaml"))
+    # Weight = 6% (under 15% cap), price $300 <= Bear $350 (P3 = Strong Buy)
+    snap = _build_test_snapshot(
+        msft_qty=Decimal("20"), msft_price=Decimal("300"), cash_amt=Decimal("94000")
+    )
+    val = {
+        "MSFT": ValuationAnchor(
+            symbol="MSFT",
+            bear_value=Decimal("350"),
+            base_value=Decimal("450"),
+            bull_value=Decimal("520"),
+        )
+    }
+
+    # 1. Missing ThesisRecord -> assumptions_stale=True, capped at Accumulate
+    res_missing = evaluate_portfolio_decisions(snap, constitution, valuations=val)
+    rec_missing = res_missing.recommendations[0]
+    assert rec_missing.assumptions_stale is True
+    assert rec_missing.action == PDIAction.ACCUMULATE
+    assert rec_missing.resolution_priority == ResolutionPriority.P2
+
+    # 2. ThesisRecord > 120 days old -> capped at Accumulate
+    res_old = evaluate_portfolio_decisions(
+        snap,
+        constitution,
+        theses={
+            "MSFT": ThesisRecord(
+                symbol="MSFT",
+                status=FundamentalsStatus.HEALTHY,
+                last_reviewed=date(2026, 7, 1),
+            )
+        },
+        valuations=val,
+    )
+    rec_old = res_old.recommendations[0]
+    assert rec_old.assumptions_stale is True
+    assert rec_old.action == PDIAction.ACCUMULATE
+
+    # 3. ThesisRecord < 120d old, but predates newer SEC 10-Q -> capped at Accumulate
+    res_filing = evaluate_portfolio_decisions(
+        snap,
+        constitution,
+        theses={
+            "MSFT": ThesisRecord(
+                symbol="MSFT",
+                status=FundamentalsStatus.HEALTHY,
+                last_reviewed=date(2026, 10, 15),
+            )
+        },
+        valuations=val,
+        fundamentals_by_symbol={
+            "MSFT": FundamentalSummary(
+                symbol="MSFT",
+                filing_form="10-Q",
+                filed_date=date(2026, 11, 5),
+                stale=False,
+            )
+        },
+    )
+    rec_filing = res_filing.recommendations[0]
+    assert rec_filing.assumptions_stale is True
+    assert rec_filing.action == PDIAction.ACCUMULATE
+    assert any("predates latest SEC 10-Q" in r for r in rec_filing.core_risks)
+
+
+def test_p2_sec_edgar_red_flags_downgrade_to_watch_and_trigger_review() -> None:
+    """Code Audit #3: 2+ consecutive negative FCF quarters -> WATCH + 5-card checkup."""
+    from investment_agent.data_sources.sec_edgar import FundamentalSummary
+
+    constitution = load_constitution(Path("config/investment_constitution.yaml"))
+    snap = _build_test_snapshot(
+        msft_qty=Decimal("20"), msft_price=Decimal("300"), cash_amt=Decimal("94000")
+    )
+    res = evaluate_portfolio_decisions(
+        snap,
+        constitution,
+        theses={
+            "MSFT": ThesisRecord(
+                symbol="MSFT",
+                status=FundamentalsStatus.HEALTHY,
+                last_reviewed=date(2026, 11, 20),
+            )
+        },
+        valuations={
+            "MSFT": ValuationAnchor(
+                symbol="MSFT",
+                bear_value=Decimal("350"),
+                base_value=Decimal("450"),
+                bull_value=Decimal("520"),
+            )
+        },
+        fundamentals_by_symbol={
+            "MSFT": FundamentalSummary(
+                symbol="MSFT",
+                filing_form="10-Q",
+                filed_date=date(2026, 11, 10),
+                stale=False,
+                recent_quarterly_fcf=[Decimal("-120000000"), Decimal("-80000000")],
+                consecutive_negative_fcf_quarters=2,
+                hard_red_flags=[
+                    "Free cash flow negative for 2 consecutive quarters "
+                    "($-120,000,000, $-80,000,000)"
+                ],
+            )
+        },
+    )
+    rec = res.recommendations[0]
+    assert rec.fundamentals_status == FundamentalsStatus.WATCH
+    assert rec.action == PDIAction.ACCUMULATE
+    assert rec.resolution_priority == ResolutionPriority.P2
+    assert rec.requires_pre_trade_challenge is True
+    assert any("5 格体检卡" in r for r in rec.core_risks)

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime
+from typing import Any
 
 from investment_agent.data_sources.diagnostics_provider import (
     DiagnosticsDataProvider,
@@ -91,6 +92,7 @@ def run_diagnostics(
     portfolio_symbols: list[str] | None = None,
     provider: DiagnosticsDataProvider | None = None,
     as_of: datetime | None = None,
+    calibration: Any | None = None,
 ) -> DiagnosticsReport:
     """Run PRD v1.3 §9 valuation & multi-timeframe regime diagnostics."""
     now = as_of or datetime.now(UTC)
@@ -131,6 +133,17 @@ def run_diagnostics(
             pe_10y.percentile if pe_10y else None,
             erp_pct=erp_pct,
             div_yield_5y_pct=raw.dividend_yield_5y_percentile,
+            undervalued_pe_pct=(
+                calibration.valuation_undervalued_pe_pct if calibration is not None else 20.0
+            ),
+            overvalued_pe_pct=(
+                calibration.valuation_overvalued_pe_pct if calibration is not None else 80.0
+            ),
+            overvalued_erp_floor_pct=(
+                calibration.valuation_overvalued_erp_floor_pct
+                if calibration is not None
+                else -0.5
+            ),
         )
 
         valuation = ValuationMetrics(
@@ -200,7 +213,7 @@ def run_diagnostics(
         summary = (
             f"{sym} (${raw.current_price}): {regime_label} | "
             f"TTM P/E={raw.trailing_pe or 'N/A'}, Fwd P/E={raw.forward_pe or 'N/A'}, "
-            f"ERP={f'{erp_pct}%' if erp_pct is not None else 'N/A'} | "
+            f"名义 ERP (^TNX)={f'{erp_pct}%' if erp_pct is not None else 'N/A'} | "
             f"RSI(D/W)={rsi_d or 'N/A'}/{rsi_w or 'N/A'} → {dca_pacing.value}"
         )
 
