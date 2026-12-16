@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from datetime import date
 from decimal import Decimal
 from typing import Protocol
@@ -50,19 +51,24 @@ class YFinanceMarketDataProvider:
                 hist = yf.Ticker(yf_symbol).history(period="5d")
             except Exception:
                 continue
-            if hist is None or hist.empty:
+            if hist is None or hist.empty or "Close" not in hist:
                 continue
-            last_row = hist.iloc[-1]
-            close_val = last_row.get("Close")
-            if close_val is None:
+            closes = hist["Close"].dropna()
+            if closes.empty:
                 continue
-            idx_val = hist.index[-1]
+            try:
+                close_float = float(closes.iloc[-1])
+            except (TypeError, ValueError):
+                continue
+            if not math.isfinite(close_float) or close_float <= 0:
+                continue
+            idx_val = closes.index[-1]
             price_date = idx_val.date() if hasattr(idx_val, "date") else date.today()
             results.append(
                 MarketPrice(
                     symbol=symbol,
                     price_date=price_date,
-                    close_price=Decimal(str(round(float(close_val), 4))),
+                    close_price=Decimal(str(round(close_float, 4))),
                     currency="USD",
                     source="yfinance",
                 )

@@ -406,3 +406,32 @@ def test_parse_sec_edgar_company_facts_detects_consecutive_negative_fcf_with_ytd
     assert summary.consecutive_negative_fcf_quarters == 2
     assert len(summary.hard_red_flags) == 1
     assert "2 consecutive quarters" in summary.hard_red_flags[0]
+
+
+def test_yfinance_market_data_provider_skips_nan_closes() -> None:
+    import pandas as pd
+    import yfinance as yf
+
+    from investment_agent.data_sources.market_data import YFinanceMarketDataProvider
+
+    idx_partial = pd.to_datetime(["2026-12-14", "2026-12-15"])
+    df_trailing_nan = pd.DataFrame({"Close": [123.45, float("nan")]}, index=idx_partial)
+    df_all_nan = pd.DataFrame({"Close": [float("nan"), float("nan")]}, index=idx_partial)
+
+    class _FakeTicker:
+        def __init__(self, sym: str) -> None:
+            self._sym = sym
+
+        def history(self, period: str = "5d"):
+            if self._sym == "NVDA":
+                return df_trailing_nan
+            return df_all_nan
+
+    with patch.object(yf, "Ticker", side_effect=_FakeTicker):
+        prices = YFinanceMarketDataProvider().fetch_latest_prices(["NVDA", "BADSYM"])
+
+    assert len(prices) == 1
+    assert prices[0].symbol == "NVDA"
+    assert prices[0].price_date == date(2026, 12, 14)
+    assert prices[0].close_price == Decimal("123.45")
+

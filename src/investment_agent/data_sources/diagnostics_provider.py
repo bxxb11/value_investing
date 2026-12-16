@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 from dataclasses import dataclass, field
@@ -222,17 +223,24 @@ class HybridDiagnosticsDataProvider:
 
         try:
             tnx = yf.Ticker("^TNX").history(period="5d")
-            if tnx is not None and not tnx.empty:
-                val = float(tnx["Close"].iloc[-1])
-                # ^TNX is quoted in % * 1 or % directly depending on feed (usually ~4.25)
-                treasury_10y = round(val / 10.0 if val > 20.0 else val, 2)
+            if tnx is not None and not tnx.empty and "Close" in tnx:
+                tnx_closes = tnx["Close"].dropna()
+                if not tnx_closes.empty:
+                    val = float(tnx_closes.iloc[-1])
+                    if math.isfinite(val):
+                        # ^TNX is quoted in % * 1 or % directly depending on feed (usually ~4.25)
+                        treasury_10y = round(val / 10.0 if val > 20.0 else val, 2)
         except Exception:
             pass
 
         try:
             vix_hist = yf.Ticker("^VIX").history(period="5d")
-            if vix_hist is not None and not vix_hist.empty:
-                vix = round(float(vix_hist["Close"].iloc[-1]), 2)
+            if vix_hist is not None and not vix_hist.empty and "Close" in vix_hist:
+                vix_closes = vix_hist["Close"].dropna()
+                if not vix_closes.empty:
+                    vix_val = float(vix_closes.iloc[-1])
+                    if math.isfinite(vix_val):
+                        vix = round(vix_val, 2)
         except Exception:
             pass
 
