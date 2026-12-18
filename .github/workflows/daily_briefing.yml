@@ -2,8 +2,8 @@ name: Daily Portfolio Briefing
 
 on:
   schedule:
-    # 06:00 PT (14:00 UTC in winter / 13:00 UTC in DST) Mon-Fri
-    - cron: "0 14 * * 1-5"
+    # 06:00 PT (14:00 UTC in winter / 13:00 UTC in DST) Tue, Thu, Sun
+    - cron: "0 14 * * 0,2,4"
   workflow_dispatch:
     inputs:
       dry_run:
