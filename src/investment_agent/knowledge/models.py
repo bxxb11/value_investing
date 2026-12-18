@@ -1,4 +1,4 @@
-"""Pydantic models for lean Compound Knowledge, overrides, and ledgers (PRD v1.5 PR-3)."""
+"""Minimalist Compound Knowledge models: Dossiers + Overrides (PRD v1.6)."""
 
 from __future__ import annotations
 
@@ -26,7 +26,7 @@ class OverrideStatus(StrEnum):
 
 
 class RejectionCategory(StrEnum):
-    """Structured rejection categorization for decision attribution."""
+    """Structured rejection categorization."""
 
     TAX_TIMING = "tax_timing"
     VALUATION_MODEL_MISMATCH = "valuation_model_mismatch"
@@ -88,10 +88,16 @@ class ScopedOverride(BaseModel):
                 f"ScopedOverride TTL ({(self.expires_at - self.created_at).days}d) exceeds "
                 "hard ceiling of 180 days."
             )
-        forbidden = {"P0", "P0_BLOCK", "P2_THESIS_INVALIDATED"}
+        forbidden = {
+            "P0",
+            "P0_BLOCK",
+            "P2_THESIS_INVALIDATED",
+            "CIRCUIT_BREAKER_HOLD",
+        }
         if any(a.strip().upper() in forbidden for a in self.suppressed_actions):
             raise ValueError(
-                "Overrides are strictly forbidden from suppressing P0 or P2 INVALIDATED."
+                "Overrides are strictly forbidden from suppressing P0, P2 INVALIDATED, "
+                "or CIRCUIT_BREAKER_HOLD."
             )
         return self
 
@@ -112,47 +118,44 @@ class OverrideEvaluation(BaseModel):
     note: str = ""
 
 
-class RecommendationLedgerEntry(BaseModel):
-    """Daily deduplicated PDI recommendation snapshot for future attribution."""
+class UnfreezeCondition(BaseModel):
+    """Symmetric objective milestone required to clear CIRCUIT_BREAKER_HOLD (PRD v1.6.1)."""
 
-    rec_id: str
-    as_of_date: date
-    symbol: str
-    action: str
-    resolution_priority: str
-    rule_code: str = ""
-    price_at_rec: Decimal
-    benchmark_symbol: str = "VOO"
-    benchmark_price_at_rec: Decimal | None = None
-    margin_of_safety_pct: Decimal | None = None
-    valuation_regime: str = ""
-    technical_regime: str = ""
-    confidence: str = "medium"
-    conflict_note: str = ""
+    condition: str
+    status: str = "pending"
+    verification_source: str = ""
 
 
 class DossierSummary(BaseModel):
-    """Lightweight summary parsed from knowledge/dossiers/<TICKER>.md."""
+    """Dossier Frontmatter Contract parsed from knowledge/dossiers/<TICKER>.md (PRD v1.6.1)."""
 
     symbol: str
+    asset_track: str = "SATELLITE_STOCK"
     status: str = "healthy"
     one_line_thesis: str = ""
+    profit_engine: str = ""
+    effective_window_start: str = ""
+    window_locked_in_dossier: bool = False
+    primary_gate_metric: str = ""
+    percentile_confidence: str = "MISSING"
+    buy_zone_price: Decimal | None = None
+    business_cyclicality: str = ""
+    circuit_breaker_flags: list[str] = Field(default_factory=list)
+    unfreeze_conditions: list[UnfreezeCondition] = Field(default_factory=list)
+    research_signal: str = ""
     last_reviewed: date | None = None
+    valid_until: date | None = None
     next_review_after: date | None = None
     tags: list[str] = Field(default_factory=list)
 
-
-class LessonCard(BaseModel):
-    """Distilled cross-ticker lesson parsed from knowledge/lessons/<slug>.md."""
-
-    id: str
-    title: str
-    status: str = "draft"
-    confidence: str = "medium"
-    applies_to_tags: list[str] = Field(default_factory=list)
-    applies_to_rules: list[str] = Field(default_factory=list)
-    summary: str = ""
-    review_after: date | None = None
+    @property
+    def pending_unfreeze_conditions(self) -> list[UnfreezeCondition]:
+        """Return unfreeze milestones that have not yet been objectively cleared."""
+        return [
+            cond
+            for cond in self.unfreeze_conditions
+            if cond.status.strip().lower() != "cleared"
+        ]
 
 
 class ReviewTrigger(BaseModel):
@@ -162,60 +165,6 @@ class ReviewTrigger(BaseModel):
     severity: str = "warning"
     symbol: str | None = None
     message: str
-
-
-class SignalVerdict(StrEnum):
-    """Objective post-horizon outcome verdict for a historical recommendation."""
-
-    VALIDATED = "validated"
-    FALSIFIED = "falsified"
-    MISSED_UPSIDE = "missed_upside"
-    INCONCLUSIVE = "inconclusive"
-
-
-class OutcomeRecord(BaseModel):
-    """30/90/180-day quantitative attribution record in outcomes.jsonl."""
-
-    outcome_id: str
-    rec_id: str
-    symbol: str
-    action: str
-    rule_code: str = ""
-    horizon_days: int
-    evaluated_at: date
-    price_at_rec: Decimal
-    price_at_eval: Decimal
-    abs_return_pct: Decimal
-    benchmark_symbol: str = "VOO"
-    benchmark_return_pct: Decimal
-    excess_return_pct: Decimal
-    signal_verdict: SignalVerdict
-    user_decision_state: str = ""
-
-
-class RulePatternStat(BaseModel):
-    """Aggregated rejection and outcome stats per rule_code / symbol."""
-
-    rule_code: str
-    symbol: str | None = None
-    rejection_count: int = 0
-    validated_count: int = 0
-    falsified_count: int = 0
-    missed_upside_count: int = 0
-    inconclusive_count: int = 0
-
-
-class PatternReport(BaseModel):
-    """Structured diagnostic report consumed by Retrospective & Weekly Co-Creation Skill."""
-
-    as_of_date: date
-    pending_outcomes_count: int = 0
-    stale_dossiers: list[str] = Field(default_factory=list)
-    stale_lessons: list[str] = Field(default_factory=list)
-    repeated_rejections: list[RulePatternStat] = Field(default_factory=list)
-    rule_outcome_stats: list[RulePatternStat] = Field(default_factory=list)
-    woken_or_expiring_overrides: list[str] = Field(default_factory=list)
-    suggested_weekly_topics: list[str] = Field(default_factory=list)
 
 
 class IndustryTrackSummary(BaseModel):
@@ -230,22 +179,6 @@ class IndustryTrackSummary(BaseModel):
     candidate_leaders: list[str] = Field(default_factory=list)
 
 
-class KnowledgeStatusSummary(BaseModel):
-    """Health summary for `invest-agent knowledge-status`."""
-
-    as_of_date: date
-    active_overrides_count: int = 0
-    expiring_or_woken_overrides_count: int = 0
-    recommendations_count: int = 0
-    outcomes_count: int = 0
-    pending_outcomes_count: int = 0
-    decision_logs_count: int = 0
-    dossiers_count: int = 0
-    lessons_count: int = 0
-    industries_count: int = 0
-    review_triggers: list[ReviewTrigger] = Field(default_factory=list)
-
-
 class KnowledgeContext(BaseModel):
     """Aggregated read-only knowledge context for PDI & daily briefing rendering."""
 
@@ -253,4 +186,3 @@ class KnowledgeContext(BaseModel):
     woken_overrides: list[OverrideEvaluation] = Field(default_factory=list)
     review_triggers: list[ReviewTrigger] = Field(default_factory=list)
     dossier_summaries: dict[str, DossierSummary] = Field(default_factory=dict)
-    matched_lessons: dict[str, list[LessonCard]] = Field(default_factory=dict)

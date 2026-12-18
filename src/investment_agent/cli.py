@@ -21,15 +21,10 @@ from investment_agent.config.constitution import (
     load_constitution,
     save_constitution,
 )
-from investment_agent.data_sources.diagnostics_provider import build_default_offline_provider
-from investment_agent.data_sources.macro_signals import (
-    LiveMacroSignalsProvider,
-    MacroSignalsProvider,
-    build_default_offline_macro_provider,
-)
 from investment_agent.data_sources.market_data import (
     MarketDataProvider,
     YFinanceMarketDataProvider,
+    fetch_benchmark_52w_drawdown,
 )
 from investment_agent.data_sources.sec_edgar import FundamentalSummary, SecEdgarClient
 from investment_agent.decisions.challenge import generate_pre_trade_challenge
@@ -38,7 +33,6 @@ from investment_agent.decisions.journal import (
     DecisionState,
     JsonlDecisionJournal,
 )
-from investment_agent.diagnostics import format_diagnostics_markdown, run_diagnostics
 from investment_agent.goal_tracker import (
     format_goal_simulation_markdown,
     simulate_retirement_goal,
@@ -66,16 +60,9 @@ from investment_agent.knowledge import (
     InvalidationTriggers,
     KnowledgeStore,
     OverrideScope,
-    RecommendationLedgerEntry,
     RejectionCategory,
     ScopedOverride,
     build_knowledge_context,
-    detect_patterns,
-    evaluate_outcomes,
-    format_knowledge_status_markdown,
-    format_outcomes_markdown,
-    format_patterns_markdown,
-    get_knowledge_status,
 )
 from investment_agent.mcp.readonly_proxy import ReadOnlyMcpProxy, resolve_upstream_command
 from investment_agent.models.domain import (
@@ -96,6 +83,7 @@ from investment_agent.portfolio.snapshot import (
 from investment_agent.storage.repository import SupabaseConfig
 from investment_agent.storage.supabase_repo import SupabasePortfolioRepository
 from investment_agent.strategy import (
+    BenchmarkDrawdownSnapshot,
     check_rebalance_5_25,
     evaluate_shield_deployment,
     format_shield_markdown,
@@ -495,16 +483,32 @@ def _cmd_sync_robinhood(
     return 0 if snapshot.dq_report.passed else 1
 
 
-def _extract_benchmark_pe(diagnostics: Any, benchmark_symbol: str) -> Decimal | None:
-    if diagnostics is None:
-        return None
-    target = benchmark_symbol.upper()
-    for item in diagnostics.diagnostics:
-        if item.symbol.upper() == target:
-            pe = item.valuation.trailing_pe or item.valuation.forward_pe
-            if pe is not None and pe > 0:
-                return Decimal(str(round(float(pe), 2)))
-    return None
+def _build_benchmark_drawdown(
+    benchmark_symbol: str,
+    *,
+    as_of: datetime,
+    offline: bool,
+) -> BenchmarkDrawdownSnapshot:
+    if offline:
+        return BenchmarkDrawdownSnapshot(
+            as_of=as_of,
+            benchmark_symbol=benchmark_symbol.upper(),
+            current_price=Decimal("520.00"),
+            high_52w=Decimal("540.00"),
+            drawdown_52w_pct=Decimal("-3.70"),
+            source="offline_sample",
+        )
+    px, hi, dd = fetch_benchmark_52w_drawdown(benchmark_symbol)
+    warnings = [] if dd is not None else [f"未能获取 {benchmark_symbol} 52W 历史收盘价。"]
+    return BenchmarkDrawdownSnapshot(
+        as_of=as_of,
+        benchmark_symbol=benchmark_symbol.upper(),
+        current_price=px,
+        high_52w=hi,
+        drawdown_52w_pct=dd,
+        source="yfinance",
+        warnings=warnings,
+    )
 
 
 def _cmd_daily_briefing(
@@ -516,11 +520,9 @@ def _cmd_daily_briefing(
     as_of_date: date | None,
     source: str = "auto",
     live_prices: bool | None = None,
-    cape_override: Decimal | None = None,
     knowledge_dir: Path = Path("knowledge"),
-    record_ledger: bool | None = None,
     market_provider: MarketDataProvider | None = None,
-    macro_provider: MacroSignalsProvider | None = None,
+    benchmark_snapshot: BenchmarkDrawdownSnapshot | None = None,
     edgar_client: SecEdgarClient | None = None,
     repo: SupabasePortfolioRepository | None = None,
 ) -> int:
@@ -528,7 +530,6 @@ def _cmd_daily_briefing(
     active = set(constitution.confirmed_baseline.active_brokers)
     active_repo = repo if repo is not None else _build_supabase_repo()
     store = KnowledgeStore(knowledge_dir)
-    should_record_ledger = (not dry_run) if record_ledger is None else record_ledger
 
     snapshot: PortfolioSnapshot | None = None
     snapshot_id: int | None = None
@@ -608,35 +609,19 @@ def _cmd_daily_briefing(
         if active_repo is not None and fetched_prices:
             active_repo.save_market_prices(fetched_prices)
 
-    portfolio_syms = [agg.symbol for agg in snapshot.aggregated_positions]
-    diag_provider = None if use_live_prices else build_default_offline_provider()
-    diagnostics = run_diagnostics(
-        portfolio_symbols=portfolio_syms,
-        provider=diag_provider,
-        as_of=snapshot.as_of,
-        calibration=constitution.engine_calibration,
-    )
-
     dca_plan = None
     rebalance_report = None
     if constitution.allocation_strategy is not None:
         bench_sym = constitution.allocation_strategy.shield_deployment.benchmark_symbol
-        active_macro_provider = macro_provider or (
-            LiveMacroSignalsProvider()
-            if use_live_prices
-            else build_default_offline_macro_provider()
-        )
-        macro_signals = active_macro_provider.fetch_macro_signals(
-            benchmark_symbol=bench_sym,
-            cape_override=cape_override,
-            fallback_pe=_extract_benchmark_pe(diagnostics, bench_sym),
+        effective_bench = benchmark_snapshot or _build_benchmark_drawdown(
+            bench_sym,
             as_of=snapshot.as_of,
+            offline=not use_live_prices,
         )
         dca_plan = route_monthly_dca(
             snapshot,
             constitution,
-            diagnostics=diagnostics,
-            macro_signals=macro_signals,
+            benchmark=effective_bench,
         )
         rebalance_report = check_rebalance_5_25(snapshot, constitution)
 
@@ -647,58 +632,20 @@ def _cmd_daily_briefing(
     )
     fundamentals_by_symbol = _fetch_equity_fundamentals(snapshot, active_edgar)
     overrides = store.load_overrides()
+    dossiers = store.load_dossiers()
 
     pdi_result = evaluate_portfolio_decisions(
         snapshot,
         constitution,
+        dossiers=dossiers,
         theses=theses,
         valuations=valuations,
         sector_by_symbol=sectors,
-        diagnostics=diagnostics,
         fundamentals_by_symbol=fundamentals_by_symbol or None,
         overrides=overrides,
     )
     if active_repo is not None and snapshot_id is not None and pdi_result.recommendations:
         active_repo.save_recommendations(snapshot_id, pdi_result.recommendations)
-
-    if should_record_ledger and pdi_result.recommendations and not pdi_result.blocked_by_dq:
-        diag_by_sym = {d.symbol.upper(): d for d in diagnostics.diagnostics}
-        bench_sym = (
-            constitution.allocation_strategy.shield_deployment.benchmark_symbol
-            if constitution.allocation_strategy is not None
-            else "VOO"
-        )
-        bench_diag = diag_by_sym.get(bench_sym.upper())
-        bench_price = bench_diag.valuation.current_price if bench_diag is not None else None
-        as_of_d = snapshot.as_of.date()
-        ledger_entries = [
-            RecommendationLedgerEntry(
-                rec_id=f"{as_of_d.isoformat()}:{rec.symbol.upper()}",
-                as_of_date=as_of_d,
-                symbol=rec.symbol.upper(),
-                action=rec.action.value,
-                resolution_priority=rec.resolution_priority.value,
-                rule_code=rec.rule_code,
-                price_at_rec=rec.current_price,
-                benchmark_symbol=bench_sym.upper(),
-                benchmark_price_at_rec=bench_price,
-                margin_of_safety_pct=rec.margin_of_safety_pct,
-                valuation_regime=(
-                    diag_by_sym[rec.symbol.upper()].valuation.valuation_regime.value
-                    if rec.symbol.upper() in diag_by_sym
-                    else ""
-                ),
-                technical_regime=(
-                    diag_by_sym[rec.symbol.upper()].technicals.technical_regime.value
-                    if rec.symbol.upper() in diag_by_sym
-                    else ""
-                ),
-                confidence=rec.confidence.value,
-                conflict_note=rec.conflict_resolution_note,
-            )
-            for rec in pdi_result.recommendations
-        ]
-        store.append_recommendations(ledger_entries)
 
     previous_nlv: Decimal | None = None
     previous_as_of: datetime | None = None
@@ -750,7 +697,6 @@ def _cmd_daily_briefing(
         snapshot,
         pdi_result,
         constitution,
-        diagnostics=diagnostics,
         dca_plan=dca_plan,
         rebalance_report=rebalance_report,
         previous_nlv=previous_nlv,
@@ -780,27 +726,13 @@ def _cmd_daily_briefing(
                     if dca_plan is not None
                     else []
                 ),
-                "macro_shield": (
+                "shield": (
                     {
                         "regime": shield_plan.regime.value,
-                        "baa10y_spread_pct": (
-                            str(shield_plan.macro_signals.baa10y_spread_pct)
-                            if shield_plan.macro_signals.baa10y_spread_pct is not None
-                            else None
-                        ),
-                        "vix": (
-                            str(shield_plan.macro_signals.vix)
-                            if shield_plan.macro_signals.vix is not None
-                            else None
-                        ),
-                        "benchmark_drawdown_pct": (
-                            str(shield_plan.macro_signals.benchmark_drawdown_pct)
-                            if shield_plan.macro_signals.benchmark_drawdown_pct is not None
-                            else None
-                        ),
-                        "ecy_pct": (
-                            str(shield_plan.macro_signals.ecy_pct)
-                            if shield_plan.macro_signals.ecy_pct is not None
+                        "benchmark_symbol": shield_plan.benchmark.benchmark_symbol,
+                        "drawdown_52w_pct": (
+                            str(shield_plan.benchmark.drawdown_52w_pct)
+                            if shield_plan.benchmark.drawdown_52w_pct is not None
                             else None
                         ),
                         "recommended_deploy_usd": str(shield_plan.recommended_deploy_usd),
@@ -815,10 +747,15 @@ def _cmd_daily_briefing(
                 "rebalance_needed": (
                     rebalance_report.needs_rebalance if rebalance_report is not None else False
                 ),
+                "p1_alerts": [a.model_dump(mode="json") for a in pdi_result.p1_alerts],
                 "recommendations": [
                     {
                         "symbol": r.symbol,
-                        "action": r.action.value,
+                        "signal": r.display_signal,
+                        "satellite_gate": (
+                            r.satellite_gate.value if r.satellite_gate is not None else None
+                        ),
+                        "action": r.action.value if r.action is not None else None,
                         "priority": r.resolution_priority.value,
                         "rule_code": r.rule_code,
                         "fundamentals_status": r.fundamentals_status.value,
@@ -1008,66 +945,6 @@ def _cmd_simulate_goal(
         print(report.model_dump_json(indent=2))
     else:
         print(format_goal_simulation_markdown(report))
-    return 0
-
-
-def _cmd_knowledge_status(
-    *,
-    knowledge_dir: Path,
-    config_path: Path,
-    as_of_date: date | None,
-    output_format: str,
-) -> int:
-    constitution = load_constitution(config_path)
-    store = KnowledgeStore(knowledge_dir)
-    summary = get_knowledge_status(store, constitution, as_of_date=as_of_date)
-    if output_format == "json":
-        print(summary.model_dump_json(indent=2))
-    else:
-        print(format_knowledge_status_markdown(summary))
-    return 0
-
-
-def _cmd_review_outcomes(
-    *,
-    knowledge_dir: Path,
-    config_path: Path,
-    as_of_date: date | None,
-    offline: bool,
-    output_format: str,
-    market_provider: MarketDataProvider | None = None,
-) -> int:
-    constitution = load_constitution(config_path)
-    store = KnowledgeStore(knowledge_dir)
-    created = evaluate_outcomes(
-        store,
-        constitution,
-        market_provider=market_provider,
-        as_of_date=as_of_date,
-        offline=offline,
-    )
-    if output_format == "json":
-        print(json.dumps([r.model_dump(mode="json") for r in created], indent=2))
-    else:
-        total = len(store.load_outcomes())
-        print(format_outcomes_markdown(created, total_count=total))
-    return 0
-
-
-def _cmd_detect_patterns(
-    *,
-    knowledge_dir: Path,
-    config_path: Path,
-    as_of_date: date | None,
-    output_format: str,
-) -> int:
-    constitution = load_constitution(config_path)
-    store = KnowledgeStore(knowledge_dir)
-    report = detect_patterns(store, constitution, as_of_date=as_of_date)
-    if output_format == "json":
-        print(report.model_dump_json(indent=2))
-    else:
-        print(format_patterns_markdown(report))
     return 0
 
 
@@ -1286,86 +1163,15 @@ def build_parser() -> argparse.ArgumentParser:
         dest="output_format",
     )
 
-    ks_p = subparsers.add_parser(
-        "knowledge-status",
-        help="Inspect Compound Knowledge health, overrides, and pending review triggers.",
-    )
-    ks_p.add_argument("--knowledge-dir", type=Path, default=Path("knowledge"))
-    ks_p.add_argument("--config", type=Path, default=Path("config/investment_constitution.yaml"))
-    ks_p.add_argument("--as-of", type=date.fromisoformat, default=None)
-    ks_p.add_argument(
-        "--format",
-        choices=["markdown", "json"],
-        default="markdown",
-        dest="output_format",
-    )
-
-    ro_p = subparsers.add_parser(
-        "review-outcomes",
-        help="Backfill 30/90/180-day quantitative attribution for historical recommendations.",
-    )
-    ro_p.add_argument("--knowledge-dir", type=Path, default=Path("knowledge"))
-    ro_p.add_argument("--config", type=Path, default=Path("config/investment_constitution.yaml"))
-    ro_p.add_argument("--as-of", type=date.fromisoformat, default=None)
-    ro_p.add_argument("--offline", action="store_true")
-    ro_p.add_argument(
-        "--format",
-        choices=["markdown", "json"],
-        default="markdown",
-        dest="output_format",
-    )
-
-    dp_p = subparsers.add_parser(
-        "detect-patterns",
-        help="Detect repeated rejections, outcome bias, and weekly co-creation topics.",
-    )
-    dp_p.add_argument("--knowledge-dir", type=Path, default=Path("knowledge"))
-    dp_p.add_argument("--config", type=Path, default=Path("config/investment_constitution.yaml"))
-    dp_p.add_argument("--as-of", type=date.fromisoformat, default=None)
-    dp_p.add_argument(
-        "--format",
-        choices=["markdown", "json"],
-        default="markdown",
-        dest="output_format",
-    )
-
-    diag_p = subparsers.add_parser(
-        "diagnose",
-        help="Run PRD v1.3 §9 valuation multiples & multi-timeframe regime diagnostics.",
-    )
-    diag_p.add_argument(
-        "--symbols",
-        nargs="+",
-        default=None,
-        help="Tickers to diagnose (defaults to VOO QQQM SCHD).",
-    )
-    diag_p.add_argument(
-        "--format",
-        choices=["markdown", "json"],
-        default="markdown",
-        dest="output_format",
-    )
-    diag_p.add_argument(
-        "--offline",
-        action="store_true",
-        help="Use deterministic offline sample data instead of live market APIs.",
-    )
-
     dca_p = subparsers.add_parser(
         "route-dca",
-        help="Run Step A deterministic monthly DCA routing & Scheme 5+3 shield check.",
+        help="Run Step A pure-deficit monthly DCA routing & 52W drawdown shield check.",
     )
     dca_p.add_argument("--config", type=Path, default=Path("config/investment_constitution.yaml"))
     dca_p.add_argument("--samples-dir", type=Path, default=Path("data/samples"))
     dca_p.add_argument("--source", choices=["auto", "csv", "supabase"], default="auto")
     dca_p.add_argument("--amount", type=Decimal, default=None)
     dca_p.add_argument("--offline", action="store_true")
-    dca_p.add_argument(
-        "--cape",
-        type=Decimal,
-        default=None,
-        help="Optional explicit Shiller CAPE override for ECY calculation.",
-    )
     dca_p.add_argument(
         "--format",
         choices=["markdown", "json"],
@@ -1375,7 +1181,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     shield_p = subparsers.add_parser(
         "macro-shield",
-        help="Run Scheme 5+3 Tri-Factor SGOV Shield thermometer (ECY + BAA10Y + VIX/DD).",
+        help="Run minimalist 52W drawdown SGOV shield ladder (-15% / -20% / -25%).",
     )
     shield_p.add_argument(
         "--config", type=Path, default=Path("config/investment_constitution.yaml")
@@ -1383,12 +1189,6 @@ def build_parser() -> argparse.ArgumentParser:
     shield_p.add_argument("--samples-dir", type=Path, default=Path("data/samples"))
     shield_p.add_argument("--source", choices=["auto", "csv", "supabase"], default="auto")
     shield_p.add_argument("--offline", action="store_true")
-    shield_p.add_argument(
-        "--cape",
-        type=Decimal,
-        default=None,
-        help="Optional explicit Shiller CAPE override for ECY calculation.",
-    )
     shield_p.add_argument(
         "--format",
         choices=["markdown", "json"],
@@ -1398,7 +1198,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     reb_p = subparsers.add_parser(
         "check-rebalance",
-        help="Run Step A 5/25 threshold rebalancing & prohibited-asset check (PRD v1.4 §5.2).",
+        help="Run Step A 5/25 threshold rebalancing & prohibited-asset check.",
     )
     reb_p.add_argument("--config", type=Path, default=Path("config/investment_constitution.yaml"))
     reb_p.add_argument("--samples-dir", type=Path, default=Path("data/samples"))
@@ -1426,37 +1226,6 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     alloc_p.add_argument("--clear-overrides", action="store_true")
-
-    serve_p = subparsers.add_parser(
-        "serve",
-        help="Start the Phase 2 stateless FastAPI REST API server (default 127.0.0.1:8000).",
-    )
-    serve_p.add_argument("--host", default="127.0.0.1")
-    serve_p.add_argument("--port", type=int, default=8000)
-    serve_p.add_argument("--config", type=Path, default=Path("config/investment_constitution.yaml"))
-    serve_p.add_argument("--samples-dir", type=Path, default=Path("data/samples"))
-    serve_p.add_argument("--valuations", type=Path, default=None)
-    serve_p.add_argument("--journal", type=Path, default=Path("data/imports/decision_logs.jsonl"))
-
-    dash_p = subparsers.add_parser(
-        "dashboard",
-        help=(
-            "Launch the Phase 2 Streamlit interactive Dashboard "
-            "(auto-starts local FastAPI API unless --api-url is set)."
-        ),
-    )
-    dash_p.add_argument("--host", default="127.0.0.1")
-    dash_p.add_argument("--port", type=int, default=8501)
-    dash_p.add_argument("--api-port", type=int, default=8000)
-    dash_p.add_argument(
-        "--api-url",
-        default=None,
-        help="Connect to an already running FastAPI server instead of spawning one.",
-    )
-    dash_p.add_argument("--config", type=Path, default=Path("config/investment_constitution.yaml"))
-    dash_p.add_argument("--samples-dir", type=Path, default=Path("data/samples"))
-    dash_p.add_argument("--valuations", type=Path, default=None)
-    dash_p.add_argument("--journal", type=Path, default=Path("data/imports/decision_logs.jsonl"))
 
     return parser
 
@@ -1501,21 +1270,6 @@ def _resolve_snapshot_for_cli(
     return snapshot
 
 
-def _cmd_diagnose(
-    *,
-    symbols: list[str] | None,
-    output_format: str,
-    offline: bool,
-) -> int:
-    provider = build_default_offline_provider() if offline else None
-    report = run_diagnostics(symbols=symbols, provider=provider)
-    if output_format == "json":
-        print(report.model_dump_json(indent=2))
-    else:
-        print(format_diagnostics_markdown(report))
-    return 0
-
-
 def _cmd_route_dca(
     *,
     config_path: Path,
@@ -1524,8 +1278,7 @@ def _cmd_route_dca(
     amount: Decimal | None,
     offline: bool,
     output_format: str,
-    cape_override: Decimal | None = None,
-    macro_provider: MacroSignalsProvider | None = None,
+    benchmark_snapshot: BenchmarkDrawdownSnapshot | None = None,
 ) -> int:
     constitution = load_constitution(config_path)
     snapshot = _resolve_snapshot_for_cli(
@@ -1533,41 +1286,21 @@ def _cmd_route_dca(
         samples_dir=samples_dir,
         source=source,
     )
-    diag_provider = build_default_offline_provider() if offline else None
-    core_syms = (
-        [
-            k
-            for k, s in constitution.allocation_strategy.resolved_sleeves().items()
-            if s.dca_eligible
-        ]
-        if constitution.allocation_strategy is not None
-        else None
-    )
-    diagnostics = run_diagnostics(
-        symbols=core_syms,
-        provider=diag_provider,
-        as_of=snapshot.as_of,
-    )
     bench_sym = (
         constitution.allocation_strategy.shield_deployment.benchmark_symbol
         if constitution.allocation_strategy is not None
         else "VOO"
     )
-    active_macro_provider = macro_provider or (
-        build_default_offline_macro_provider() if offline else LiveMacroSignalsProvider()
-    )
-    macro_signals = active_macro_provider.fetch_macro_signals(
-        benchmark_symbol=bench_sym,
-        cape_override=cape_override,
-        fallback_pe=_extract_benchmark_pe(diagnostics, bench_sym),
+    effective_bench = benchmark_snapshot or _build_benchmark_drawdown(
+        bench_sym,
         as_of=snapshot.as_of,
+        offline=offline,
     )
     dca_plan = route_monthly_dca(
         snapshot,
         constitution,
         amount_usd=amount,
-        diagnostics=diagnostics,
-        macro_signals=macro_signals,
+        benchmark=effective_bench,
     )
     rebalance = check_rebalance_5_25(snapshot, constitution)
     if output_format == "json":
@@ -1584,8 +1317,7 @@ def _cmd_macro_shield(
     source: str,
     offline: bool,
     output_format: str,
-    cape_override: Decimal | None = None,
-    macro_provider: MacroSignalsProvider | None = None,
+    benchmark_snapshot: BenchmarkDrawdownSnapshot | None = None,
 ) -> int:
     constitution = load_constitution(config_path)
     snapshot = _resolve_snapshot_for_cli(
@@ -1593,40 +1325,20 @@ def _cmd_macro_shield(
         samples_dir=samples_dir,
         source=source,
     )
-    diag_provider = build_default_offline_provider() if offline else None
-    core_syms = (
-        [
-            k
-            for k, s in constitution.allocation_strategy.resolved_sleeves().items()
-            if s.dca_eligible
-        ]
-        if constitution.allocation_strategy is not None
-        else None
-    )
-    diagnostics = run_diagnostics(
-        symbols=core_syms,
-        provider=diag_provider,
-        as_of=snapshot.as_of,
-    )
     bench_sym = (
         constitution.allocation_strategy.shield_deployment.benchmark_symbol
         if constitution.allocation_strategy is not None
         else "VOO"
     )
-    active_macro_provider = macro_provider or (
-        build_default_offline_macro_provider() if offline else LiveMacroSignalsProvider()
-    )
-    macro_signals = active_macro_provider.fetch_macro_signals(
-        benchmark_symbol=bench_sym,
-        cape_override=cape_override,
-        fallback_pe=_extract_benchmark_pe(diagnostics, bench_sym),
+    effective_bench = benchmark_snapshot or _build_benchmark_drawdown(
+        bench_sym,
         as_of=snapshot.as_of,
+        offline=offline,
     )
     shield_plan = evaluate_shield_deployment(
         snapshot,
         constitution,
-        macro_signals,
-        diagnostics=diagnostics,
+        effective_bench,
     )
     if output_format == "json":
         print(shield_plan.model_dump_json(indent=2))
@@ -1696,111 +1408,6 @@ def _cmd_set_allocation(
         )
     )
     return 0
-
-
-def _cmd_serve(
-    *,
-    host: str,
-    port: int,
-    config_path: Path,
-    samples_dir: Path,
-    valuations_path: Path | None,
-    journal_path: Path,
-) -> int:
-    import uvicorn
-
-    from investment_agent.api import ApiSettings, create_app
-
-    settings = ApiSettings(
-        config_path=config_path,
-        samples_dir=samples_dir,
-        valuations_path=valuations_path,
-        journal_path=journal_path,
-    )
-    app = create_app(settings=settings)
-    uvicorn.run(app, host=host, port=port)
-    return 0
-
-
-def _cmd_dashboard(
-    *,
-    host: str,
-    port: int,
-    api_port: int,
-    api_url: str | None,
-    config_path: Path,
-    samples_dir: Path,
-    valuations_path: Path | None,
-    journal_path: Path,
-) -> int:
-    import subprocess
-    import time
-
-    import httpx
-
-    from investment_agent.dashboard import app as dashboard_module
-
-    dashboard_file = Path(dashboard_module.__file__).resolve()
-    api_proc: subprocess.Popen[bytes] | None = None
-    target_api_url = api_url or f"http://127.0.0.1:{api_port}"
-
-    if api_url is None:
-        api_cmd = [
-            sys.executable,
-            "-m",
-            "investment_agent",
-            "serve",
-            "--host",
-            "127.0.0.1",
-            "--port",
-            str(api_port),
-            "--config",
-            str(config_path),
-            "--samples-dir",
-            str(samples_dir),
-            "--journal",
-            str(journal_path),
-        ]
-        if valuations_path is not None:
-            api_cmd.extend(["--valuations", str(valuations_path)])
-        api_proc = subprocess.Popen(api_cmd)
-        # Wait briefly for local FastAPI server to accept connections
-        health_url = f"{target_api_url}/api/v1/health"
-        for _ in range(30):
-            if api_proc.poll() is not None:
-                break
-            try:
-                resp = httpx.get(health_url, timeout=0.5)
-                if resp.status_code == 200:
-                    break
-            except httpx.HTTPError:
-                time.sleep(0.2)
-
-    env = os.environ.copy()
-    env["INVEST_AGENT_API_URL"] = target_api_url
-    streamlit_cmd = [
-        sys.executable,
-        "-m",
-        "streamlit",
-        "run",
-        str(dashboard_file),
-        "--server.address",
-        host,
-        "--server.port",
-        str(port),
-        "--server.headless",
-        "true",
-    ]
-    try:
-        completed = subprocess.run(streamlit_cmd, env=env, check=False)
-        return completed.returncode
-    finally:
-        if api_proc is not None and api_proc.poll() is None:
-            api_proc.terminate()
-            try:
-                api_proc.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                api_proc.kill()
 
 
 def _load_dotenv_if_present(dotenv_path: Path = Path(".env")) -> None:
@@ -1889,9 +1496,7 @@ def main(argv: list[str] | None = None) -> int:
             as_of_date=args.as_of,
             source=args.source,
             live_prices=args.live_prices,
-            cape_override=args.cape,
             knowledge_dir=args.knowledge_dir,
-            record_ledger=args.record_ledger,
         )
     if args.command == "pre-trade-challenge":
         return _cmd_pre_trade_challenge(
@@ -1935,34 +1540,6 @@ def main(argv: list[str] | None = None) -> int:
             step_up_pct=args.step_up_pct,
             output_format=args.output_format,
         )
-    if args.command == "knowledge-status":
-        return _cmd_knowledge_status(
-            knowledge_dir=args.knowledge_dir,
-            config_path=args.config,
-            as_of_date=args.as_of,
-            output_format=args.output_format,
-        )
-    if args.command == "review-outcomes":
-        return _cmd_review_outcomes(
-            knowledge_dir=args.knowledge_dir,
-            config_path=args.config,
-            as_of_date=args.as_of,
-            offline=args.offline,
-            output_format=args.output_format,
-        )
-    if args.command == "detect-patterns":
-        return _cmd_detect_patterns(
-            knowledge_dir=args.knowledge_dir,
-            config_path=args.config,
-            as_of_date=args.as_of,
-            output_format=args.output_format,
-        )
-    if args.command == "diagnose":
-        return _cmd_diagnose(
-            symbols=args.symbols,
-            output_format=args.output_format,
-            offline=args.offline,
-        )
     if args.command == "route-dca":
         return _cmd_route_dca(
             config_path=args.config,
@@ -1971,7 +1548,6 @@ def main(argv: list[str] | None = None) -> int:
             amount=args.amount,
             offline=args.offline,
             output_format=args.output_format,
-            cape_override=args.cape,
         )
     if args.command == "macro-shield":
         return _cmd_macro_shield(
@@ -1980,7 +1556,6 @@ def main(argv: list[str] | None = None) -> int:
             source=args.source,
             offline=args.offline,
             output_format=args.output_format,
-            cape_override=args.cape,
         )
     if args.command == "check-rebalance":
         return _cmd_check_rebalance(
@@ -1995,26 +1570,6 @@ def main(argv: list[str] | None = None) -> int:
             preset=args.preset,
             overrides=args.override,
             clear_overrides=args.clear_overrides,
-        )
-    if args.command == "serve":
-        return _cmd_serve(
-            host=args.host,
-            port=args.port,
-            config_path=args.config,
-            samples_dir=args.samples_dir,
-            valuations_path=args.valuations,
-            journal_path=args.journal,
-        )
-    if args.command == "dashboard":
-        return _cmd_dashboard(
-            host=args.host,
-            port=args.port,
-            api_port=args.api_port,
-            api_url=args.api_url,
-            config_path=args.config,
-            samples_dir=args.samples_dir,
-            valuations_path=args.valuations,
-            journal_path=args.journal,
         )
     return 1
 

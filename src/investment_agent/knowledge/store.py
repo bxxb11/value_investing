@@ -1,9 +1,9 @@
-"""Git-backed YAML/JSONL/Frontmatter store for knowledge/ with graceful fallback."""
+"""Minimalist Git-backed store for knowledge/dossiers/ and knowledge/overrides.yaml (PRD v1.6)."""
 
 from __future__ import annotations
 
-import re
 from datetime import date
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any
 
@@ -13,10 +13,8 @@ from investment_agent.decisions.journal import DecisionLog
 from investment_agent.knowledge.models import (
     DossierSummary,
     IndustryTrackSummary,
-    LessonCard,
-    OutcomeRecord,
-    RecommendationLedgerEntry,
     ScopedOverride,
+    UnfreezeCondition,
 )
 from investment_agent.knowledge.overrides import validate_override_ttl
 
@@ -71,8 +69,18 @@ def _parse_opt_date(val: Any) -> date | None:
         return None
 
 
+def _parse_opt_decimal(val: Any) -> Decimal | None:
+    if val is None or val == "":
+        return None
+    try:
+        dec = Decimal(str(val))
+    except InvalidOperation:
+        return None
+    return dec if dec > Decimal("0") else None
+
+
 class KnowledgeStore:
-    """Read/write store for ``knowledge/``; gracefully returns empty when directory is absent."""
+    """Read/write store for ``knowledge/`` (dossiers + overrides.yaml)."""
 
     def __init__(self, root: Path | str = Path("knowledge")) -> None:
         self.root = Path(root)
@@ -82,24 +90,12 @@ class KnowledgeStore:
         return self.root / "overrides.yaml"
 
     @property
-    def recommendations_path(self) -> Path:
-        return self.root / "ledger" / "recommendations.jsonl"
-
-    @property
     def decision_logs_path(self) -> Path:
         return self.root / "ledger" / "decision_logs.jsonl"
 
     @property
     def dossiers_dir(self) -> Path:
         return self.root / "dossiers"
-
-    @property
-    def lessons_dir(self) -> Path:
-        return self.root / "lessons"
-
-    @property
-    def outcomes_path(self) -> Path:
-        return self.root / "ledger" / "outcomes.jsonl"
 
     @property
     def industries_dir(self) -> Path:
@@ -117,7 +113,7 @@ class KnowledgeStore:
     def save_overrides(self, overrides: list[ScopedOverride]) -> None:
         self.overrides_path.parent.mkdir(parents=True, exist_ok=True)
         payload = {
-            "version": "1.0",
+            "version": "1.6",
             "overrides": [ov.model_dump(mode="json") for ov in overrides],
         }
         self.overrides_path.write_text(
@@ -137,52 +133,6 @@ class KnowledgeStore:
         existing.append(override)
         self.save_overrides(existing)
         return existing
-
-    def load_recommendations(self) -> list[RecommendationLedgerEntry]:
-        if not self.recommendations_path.is_file():
-            return []
-        entries: list[RecommendationLedgerEntry] = []
-        for line in self.recommendations_path.read_text(encoding="utf-8").splitlines():
-            stripped = line.strip()
-            if stripped:
-                entries.append(RecommendationLedgerEntry.model_validate_json(stripped))
-        return entries
-
-    def append_recommendations(self, entries: list[RecommendationLedgerEntry]) -> int:
-        if not entries:
-            return 0
-        existing_ids = {item.rec_id for item in self.load_recommendations()}
-        to_write = [e for e in entries if e.rec_id not in existing_ids]
-        if not to_write:
-            return 0
-        self.recommendations_path.parent.mkdir(parents=True, exist_ok=True)
-        with self.recommendations_path.open("a", encoding="utf-8") as handle:
-            for item in to_write:
-                handle.write(item.model_dump_json() + "\n")
-        return len(to_write)
-
-    def load_outcomes(self) -> list[OutcomeRecord]:
-        if not self.outcomes_path.is_file():
-            return []
-        entries: list[OutcomeRecord] = []
-        for line in self.outcomes_path.read_text(encoding="utf-8").splitlines():
-            stripped = line.strip()
-            if stripped:
-                entries.append(OutcomeRecord.model_validate_json(stripped))
-        return entries
-
-    def append_outcomes(self, entries: list[OutcomeRecord]) -> int:
-        if not entries:
-            return 0
-        existing_ids = {item.outcome_id for item in self.load_outcomes()}
-        to_write = [e for e in entries if e.outcome_id not in existing_ids]
-        if not to_write:
-            return 0
-        self.outcomes_path.parent.mkdir(parents=True, exist_ok=True)
-        with self.outcomes_path.open("a", encoding="utf-8") as handle:
-            for item in to_write:
-                handle.write(item.model_dump_json() + "\n")
-        return len(to_write)
 
     def load_decision_logs(self) -> list[DecisionLog]:
         if not self.decision_logs_path.is_file():
@@ -207,57 +157,65 @@ class KnowledgeStore:
             if path.name.startswith("_") or path.name.startswith("."):
                 continue
             meta, body = _parse_frontmatter(path.read_text(encoding="utf-8"))
-            sym = str(meta.get("symbol") or path.stem).strip().upper()
+            sym = str(meta.get("ticker") or meta.get("symbol") or path.stem).strip().upper()
             one_line = (
                 str(meta.get("one_line_thesis") or "").strip()
                 or _extract_first_section_line(body, "## 1.")
             )
             tags_raw = meta.get("tags") or []
             tags = [str(t).strip().lower() for t in tags_raw] if isinstance(tags_raw, list) else []
+            cb_raw = meta.get("circuit_breaker_flags") or []
+            cb_flags = (
+                [str(f).strip() for f in cb_raw if str(f).strip()]
+                if isinstance(cb_raw, list)
+                else []
+            )
+            uf_raw = meta.get("unfreeze_conditions") or []
+            unfreeze_conditions: list[UnfreezeCondition] = []
+            if isinstance(uf_raw, list):
+                for item in uf_raw:
+                    if isinstance(item, dict) and str(item.get("condition") or "").strip():
+                        unfreeze_conditions.append(
+                            UnfreezeCondition(
+                                condition=str(item.get("condition")).strip(),
+                                status=str(item.get("status") or "pending").strip().lower(),
+                                verification_source=str(
+                                    item.get("verification_source") or ""
+                                ).strip(),
+                            )
+                        )
+                    elif isinstance(item, str) and item.strip():
+                        unfreeze_conditions.append(UnfreezeCondition(condition=item.strip()))
+            buy_zone = _parse_opt_decimal(meta.get("buy_zone_price"))
+            if buy_zone is None and isinstance(meta.get("valuation_anchors"), dict):
+                buy_zone = _parse_opt_decimal(meta["valuation_anchors"].get("buy_zone_price"))
+            raw_conf = str(meta.get("percentile_confidence") or "MISSING").strip().upper()
+            if raw_conf not in {"HIGH", "LOW", "MISSING"}:
+                raw_conf = "MISSING"
+            primary_metric = str(
+                meta.get("primary_gate_metric") or meta.get("valuation_anchor_metric") or ""
+            ).strip()
             summaries[sym] = DossierSummary(
                 symbol=sym,
-                status=str(meta.get("status") or "healthy"),
+                asset_track=str(meta.get("asset_track") or "SATELLITE_STOCK").strip().upper(),
+                status=str(meta.get("status") or "healthy").strip().lower(),
                 one_line_thesis=one_line,
+                profit_engine=str(meta.get("profit_engine") or "").strip(),
+                effective_window_start=str(meta.get("effective_window_start") or "").strip(),
+                window_locked_in_dossier=bool(meta.get("window_locked_in_dossier", False)),
+                primary_gate_metric=primary_metric,
+                percentile_confidence=raw_conf,
+                buy_zone_price=buy_zone,
+                business_cyclicality=str(meta.get("business_cyclicality") or "").strip().upper(),
+                circuit_breaker_flags=cb_flags,
+                unfreeze_conditions=unfreeze_conditions,
+                research_signal=str(meta.get("research_signal") or "").strip().upper(),
                 last_reviewed=_parse_opt_date(meta.get("last_reviewed")),
+                valid_until=_parse_opt_date(meta.get("valid_until")),
                 next_review_after=_parse_opt_date(meta.get("next_review_after")),
                 tags=tags,
             )
         return summaries
-
-    def load_lessons(self) -> list[LessonCard]:
-        if not self.lessons_dir.is_dir():
-            return []
-        cards: list[LessonCard] = []
-        for path in sorted(self.lessons_dir.glob("*.md")):
-            if path.name.startswith("_") or path.name.startswith("."):
-                continue
-            meta, body = _parse_frontmatter(path.read_text(encoding="utf-8"))
-            if not meta.get("id") and not meta.get("title"):
-                continue
-            summary = (
-                _extract_first_section_line(body, "## 核心观察")
-                or _extract_first_section_line(body, "## 行动启发")
-            )
-            if not summary:
-                plain = re.sub(r"^#+\s*", "", body.strip()).splitlines()
-                summary = plain[0].strip() if plain else ""
-            cards.append(
-                LessonCard(
-                    id=str(meta.get("id") or path.stem),
-                    title=str(meta.get("title") or path.stem),
-                    status=str(meta.get("status") or "draft"),
-                    confidence=str(meta.get("confidence") or "medium"),
-                    applies_to_tags=[
-                        str(t).strip().lower() for t in (meta.get("applies_to_tags") or [])
-                    ],
-                    applies_to_rules=[
-                        str(r).strip() for r in (meta.get("applies_to_rules") or [])
-                    ],
-                    summary=summary,
-                    review_after=_parse_opt_date(meta.get("review_after")),
-                )
-            )
-        return cards
 
     def load_industries(self) -> list[IndustryTrackSummary]:
         if not self.industries_dir.is_dir():

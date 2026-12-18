@@ -1,283 +1,178 @@
-"""Tests for Phase 2.6 flexible Step A allocation, DCA routing, 5/25 rebalance, and bug fixes."""
+"""Tests for PRD v1.6 pure-deficit DCA routing, 5/25 rebalancing, and 52W drawdown SGOV shield."""
 
 from __future__ import annotations
 
+import json
 from datetime import UTC, date, datetime
 from decimal import Decimal
 from pathlib import Path
 
-import pytest
-
-from investment_agent.cli import main as cli_main
+from investment_agent.cli import main
 from investment_agent.config.constitution import load_constitution
-from investment_agent.data_sources.diagnostics_provider import (
-    RawDiagnosticsInput,
-    StaticDiagnosticsDataProvider,
-    normalize_yfinance_symbol,
-)
-from investment_agent.diagnostics import (
-    ValuationRegime,
-    run_diagnostics,
-)
-from investment_agent.diagnostics.indicators import (
-    classify_valuation_regime,
-    compute_etf_dual_pe_with_outliers,
-)
-from investment_agent.diagnostics.models import ConfidenceLevel
 from investment_agent.models.domain import (
     Account,
+    AccountType,
     AssetType,
-    Broker,
     CashBalance,
     MarketPrice,
     Position,
 )
-from investment_agent.pdi.engine import evaluate_portfolio_decisions
-from investment_agent.pdi.models import PDIAction, ResolutionPriority
 from investment_agent.portfolio.snapshot import build_portfolio_snapshot
-from investment_agent.strategy import check_rebalance_5_25, route_monthly_dca
+from investment_agent.strategy import (
+    BenchmarkDrawdownSnapshot,
+    ShieldRegime,
+    SleeveDriftStatus,
+    check_rebalance_5_25,
+    evaluate_shield_deployment,
+    route_monthly_dca,
+)
 
 
-def _make_portfolio_snapshot(
+def _build_strategy_snapshot(
     *,
-    holdings: list[tuple[str, AssetType, Decimal]],
-    cash_amt: Decimal,
+    voo_val: Decimal = Decimal("20000"),
+    qqqm_val: Decimal = Decimal("10000"),
+    cgdv_val: Decimal = Decimal("15000"),
+    vxus_val: Decimal = Decimal("0"),
+    sgov_val: Decimal = Decimal("5000"),
+    nvda_val: Decimal = Decimal("45000"),
+    tqqq_val: Decimal = Decimal("5000"),
+    cash_val: Decimal = Decimal("0"),
 ):
-    as_of = datetime(2026, 11, 30, 16, 0, tzinfo=UTC)
-    ref_date = date(2026, 11, 30)
-    acct = Account(account_id="robinhood_RH-1", broker=Broker.ROBINHOOD)
-    positions = []
-    prices = []
-    for sym, atype, mval in holdings:
-        px = Decimal("100")
-        qty = mval / px
+    as_of = datetime(2026, 11, 27, 16, 0, tzinfo=UTC)
+    acct = Account(
+        account_id="robinhood_taxable",
+        broker="robinhood",
+        account_name="Robinhood Taxable",
+        account_type=AccountType.TAXABLE,
+    )
+    items = [
+        ("VOO", AssetType.ETF, voo_val, Decimal("500")),
+        ("QQQM", AssetType.ETF, qqqm_val, Decimal("200")),
+        ("CGDV", AssetType.ETF, cgdv_val, Decimal("50")),
+        ("VXUS", AssetType.ETF, vxus_val, Decimal("60")),
+        ("SGOV", AssetType.ETF, sgov_val, Decimal("100")),
+        ("NVDA", AssetType.EQUITY, nvda_val, Decimal("150")),
+        ("TQQQ", AssetType.ETF, tqqq_val, Decimal("50")),
+    ]
+    positions: list[Position] = []
+    prices: list[MarketPrice] = []
+    for sym, atype, val, px in items:
+        if val <= 0:
+            continue
         positions.append(
             Position(
-                account_id="robinhood_RH-1",
-                broker=Broker.ROBINHOOD,
+                account_id="robinhood_taxable",
+                broker="robinhood",
                 symbol=sym,
                 asset_type=atype,
-                quantity=qty,
-                average_cost=px,
+                quantity=(val / px),
+                cost_basis=val,
                 market_price=px,
-                market_value=mval,
+                market_value=val,
                 as_of=as_of,
                 source="test",
             )
         )
-        prices.append(MarketPrice(symbol=sym, price_date=ref_date, close_price=px))
-    cash = [
-        CashBalance(
-            account_id="robinhood_RH-1",
-            broker=Broker.ROBINHOOD,
-            amount=cash_amt,
-            as_of=as_of,
-            source="test",
+        prices.append(
+            MarketPrice(
+                symbol=sym,
+                price_date=date(2026, 11, 27),
+                close_price=px,
+                currency="USD",
+                source="test",
+            )
         )
-    ]
+    cash = CashBalance(
+        account_id="robinhood_taxable",
+        broker="robinhood",
+        amount=cash_val,
+        as_of=as_of,
+        source="test",
+    )
     return build_portfolio_snapshot(
         accounts=[acct],
         positions=positions,
-        cash_balances=cash,
+        cash_balances=[cash],
         market_prices=prices,
-        as_of=as_of,
-        reference_date=ref_date,
+        reference_date=date(2026, 11, 27),
     )
 
 
-def test_flexible_allocation_presets_and_overrides() -> None:
-    constitution = load_constitution(Path("config/investment_constitution.yaml"))
-    assert constitution.allocation_strategy is not None
-    assert constitution.allocation_strategy.active_preset == "aggressive_compounder_80_5_15"
+def test_pure_deficit_dca_routing_and_rebalance_5_25() -> None:
+    constitution = load_constitution("config/investment_constitution.yaml")
+    snap = _build_strategy_snapshot()
 
-    sleeves = constitution.allocation_strategy.resolved_sleeves()
-    assert sleeves["VOO"].target_pct == Decimal("35")
-    assert sleeves["QQQM"].target_pct == Decimal("20")
-    assert sleeves["SCHD"].target_pct == Decimal("15")
-    assert sleeves["VXUS"].target_pct == Decimal("10")
-    assert sleeves["SGOV"].target_pct == Decimal("5")
-    assert sleeves["SATELLITE"].target_pct == Decimal("15")
-
-    # Apply valid custom overrides
-    constitution.allocation_strategy.custom_overrides = {
-        "VOO": Decimal("40"),
-        "QQQM": Decimal("15"),
-    }
-    overridden = constitution.allocation_strategy.resolved_sleeves()
-    assert overridden["VOO"].target_pct == Decimal("40")
-    assert overridden["QQQM"].target_pct == Decimal("15")
-
-    # Invalid sum != 100% fails validation
-    constitution.allocation_strategy.custom_overrides = {"VOO": Decimal("50")}
-    with pytest.raises(ValueError, match="must sum to 100%"):
-        constitution.allocation_strategy.resolved_sleeves()
-
-
-def test_normalize_yfinance_symbol_preserves_international_suffixes() -> None:
-    assert normalize_yfinance_symbol("BRK.B") == "BRK-B"
-    assert normalize_yfinance_symbol("BF.B") == "BF-B"
-    assert normalize_yfinance_symbol("2330.TW") == "2330.TW"
-    assert normalize_yfinance_symbol("SHEL.L") == "SHEL.L"
-    assert normalize_yfinance_symbol("ASML.AS") == "ASML.AS"
-    assert normalize_yfinance_symbol("0700.HK") == "0700.HK"
-
-
-def test_true_fund_coverage_and_20_80_thresholds() -> None:
-    # Constituents sum to 0.20 (20% of fund) -> true_fund_coverage_pct = 20.0, not 100.0
-    dual = compute_etf_dual_pe_with_outliers(
-        [("AAPL", 0.12, 30.0, 25.0), ("MSFT", 0.08, 32.0, 28.0)]
-    )
-    assert dual["coverage_pct"] == 100.0
-    assert dual["true_fund_coverage_pct"] == 20.0
-
-    assert classify_valuation_regime(22.0, 22.0) == ValuationRegime.FAIR
-    assert classify_valuation_regime(18.0, 19.0) == ValuationRegime.UNDERVALUED
-    assert classify_valuation_regime(78.0, 78.0) == ValuationRegime.FAIR
-    assert classify_valuation_regime(82.0, 85.0) == ValuationRegime.OVERVALUED
-
-    provider = StaticDiagnosticsDataProvider(
-        inputs={
-            "VXUS": RawDiagnosticsInput(
-                symbol="VXUS",
-                asset_class="ETF",
-                current_price=Decimal("79.5"),
-                daily_closes=[75.0 + i * 0.02 for i in range(260)],
-                weekly_closes=[74.0 + i * 0.1 for i in range(60)],
-                trailing_pe=16.5,
-                forward_pe=14.8,
-                historical_pe_5y=[14.0, 15.0, 16.0, 17.0, 18.0],
-                etf_coverage_pct=100.0,
-                true_fund_coverage_pct=12.0,
-            )
-        }
-    )
-    rep = run_diagnostics(["VXUS"], provider=provider)
-    assert rep.diagnostics[0].confidence == ConfidenceLevel.LOW
-
-
-def test_pdi_protects_core_etf_from_p3_trim_and_flags_prohibited_etf() -> None:
-    constitution = load_constitution(Path("config/investment_constitution.yaml"))
-    snap = _make_portfolio_snapshot(
-        holdings=[
-            ("VOO", AssetType.ETF, Decimal("7000")),
-            ("TQQQ", AssetType.ETF, Decimal("2000")),
-        ],
-        cash_amt=Decimal("91000"),
-    )
-    provider = StaticDiagnosticsDataProvider(
-        inputs={
-            "VOO": RawDiagnosticsInput(
-                symbol="VOO",
-                asset_class="ETF",
-                current_price=Decimal("670"),
-                daily_closes=[600.0 + i * 0.25 for i in range(260)],
-                weekly_closes=[580.0 + i * 1.2 for i in range(60)],
-                trailing_pe=28.0,
-                forward_pe=24.0,
-                historical_pe_5y=[19.0, 21.0, 23.0, 24.0, 25.0],
-                true_fund_coverage_pct=36.0,
-            ),
-            "TQQQ": RawDiagnosticsInput(
-                symbol="TQQQ",
-                asset_class="ETF",
-                current_price=Decimal("80"),
-                daily_closes=[70.0 + i * 0.04 for i in range(260)],
-                weekly_closes=[68.0 + i * 0.2 for i in range(60)],
-            ),
-        }
-    )
-    diag = run_diagnostics(["VOO", "TQQQ"], provider=provider, as_of=snap.as_of)
-    pdi = evaluate_portfolio_decisions(snap, constitution, diagnostics=diag)
-    by_sym = {r.symbol: r for r in pdi.recommendations}
-
-    assert by_sym["VOO"].action == PDIAction.HOLD
-    assert "Core ETF P3 protection" in by_sym["VOO"].conflict_resolution_note
-    assert by_sym["TQQQ"].action == PDIAction.EXIT_REVIEW
-    assert by_sym["TQQQ"].resolution_priority == ResolutionPriority.P1
-
-
-def test_route_dca_and_rebalance_5_25_with_proxy_and_cash_floor() -> None:
-    constitution = load_constitution(Path("config/investment_constitution.yaml"))
-    # Total NLV = $100,000; Cash = $2,000 (2% < 5% IPS floor -> $1,300 routes to SGOV first!)
-    snap_low_cash = _make_portfolio_snapshot(
-        holdings=[
-            ("VOO", AssetType.ETF, Decimal("30000")),
-            ("CGDV", AssetType.ETF, Decimal("10000")),
-            ("NVDA", AssetType.EQUITY, Decimal("40000")),
-            ("NASA", AssetType.ETF, Decimal("18000")),
-        ],
-        cash_amt=Decimal("2000"),
-    )
-    plan_low = route_monthly_dca(snap_low_cash, constitution)
-    assert plan_low.cash_floor_priority_triggered is True
-    assert plan_low.lines[0].symbol == "SGOV"
-    assert plan_low.lines[0].allocated_usd == Decimal("1300.00")
-
-    # Healthy cash = $10,000 (10%); CGDV counts toward SCHD (10% vs 15% target);
-    # NVDA never gets DCA; total routed = $1,300.00 exactly
-    snap_ok_cash = _make_portfolio_snapshot(
-        holdings=[
-            ("VOO", AssetType.ETF, Decimal("25000")),
-            ("QQQM", AssetType.ETF, Decimal("15000")),
-            ("CGDV", AssetType.ETF, Decimal("10000")),
-            ("VXUS", AssetType.ETF, Decimal("1000")),
-            ("NVDA", AssetType.EQUITY, Decimal("35000")),
-            ("NASA", AssetType.ETF, Decimal("4000")),
-        ],
-        cash_amt=Decimal("10000"),
-    )
-    plan = route_monthly_dca(snap_ok_cash, constitution)
-    assert plan.cash_floor_priority_triggered is False
+    plan = route_monthly_dca(snap, constitution, amount_usd=Decimal("1300"))
+    assert plan.active_preset == "aggressive_compounder_80_5_15"
     assert sum((ln.allocated_usd for ln in plan.lines), Decimal("0")) == Decimal("1300.00")
+    # CGDV counts as SCHD proxy (15% == 15% target), so SCHD gets $0; SATELLITE never gets DCA
     routed_syms = {ln.symbol for ln in plan.lines}
-    assert "NVDA" not in routed_syms
+    assert "SCHD" not in routed_syms
     assert "SATELLITE" not in routed_syms
-    assert "NASA" not in routed_syms
+    assert {"VOO", "QQQM", "VXUS"}.issubset(routed_syms)
 
-    reb = check_rebalance_5_25(snap_ok_cash, constitution)
+    reb = check_rebalance_5_25(snap, constitution)
     assert reb.needs_rebalance is True
-    assert reb.prohibited_holdings == {"NASA": Decimal("4.00")}
+    assert "TQQQ" in reb.prohibited_holdings
     by_sleeve = {s.sleeve: s for s in reb.sleeves}
-    assert by_sleeve["SCHD"].proxy_breakdown == {"CGDV": Decimal("10.00")}
-    assert by_sleeve["SATELLITE"].actual_pct == Decimal("35.00")
+    assert by_sleeve["SCHD"].status == SleeveDriftStatus.ON_TARGET
+    assert by_sleeve["SATELLITE"].status == SleeveDriftStatus.OVERWEIGHT_BREACH
 
 
-def test_cli_route_dca_check_rebalance_and_set_allocation(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
-) -> None:
-    cfg_copy = tmp_path / "constitution.yaml"
-    cfg_copy.write_text(
-        Path("config/investment_constitution.yaml").read_text(encoding="utf-8"),
-        encoding="utf-8",
+def test_52w_drawdown_shield_ladder_15_20_25_and_operational_floor() -> None:
+    constitution = load_constitution("config/investment_constitution.yaml")
+    snap = _build_strategy_snapshot(sgov_val=Decimal("5000"))  # 5% of $100k -> $4,500 deployable
+
+    # -10% routine pullback must NOT trigger deployment
+    b10 = BenchmarkDrawdownSnapshot(
+        as_of=snap.as_of,
+        benchmark_symbol="VOO",
+        current_price=Decimal("450"),
+        high_52w=Decimal("500"),
+        drawdown_52w_pct=Decimal("-10.00"),
     )
+    p10 = evaluate_shield_deployment(snap, constitution, b10)
+    assert p10.regime == ShieldRegime.NORMAL_HOLD
+    assert p10.is_actionable_deployment is False
+    assert p10.recommended_deploy_usd == Decimal("0.00")
 
-    rc = cli_main(
-        [
-            "set-allocation",
-            "--config",
-            str(cfg_copy),
-            "--preset",
-            "aggressive_compounder_80_5_15",
-            "--override",
-            "VOO=40",
-            "--override",
-            "QQQM=15",
-        ]
-    )
-    assert rc == 0
-    out = capsys.readouterr().out
-    assert '"VOO": "40"' in out
+    # -15% -> T1 (33% of $4,500 = $1,485)
+    b15 = b10.model_copy(update={"drawdown_52w_pct": Decimal("-15.00")})
+    p15 = evaluate_shield_deployment(snap, constitution, b15)
+    assert p15.regime == ShieldRegime.DEPLOY_T1
+    assert p15.is_actionable_deployment is True
+    assert p15.recommended_deploy_usd == Decimal("1485.00")
 
-    rc2 = cli_main(
-        ["route-dca", "--config", str(cfg_copy), "--source", "csv", "--offline", "--format", "json"]
-    )
-    assert rc2 == 0
-    dca_out = capsys.readouterr().out
-    assert '"total_amount_usd": "1300"' in dca_out
+    # -20% -> T2 (66% of $4,500 = $2,970)
+    b20 = b10.model_copy(update={"drawdown_52w_pct": Decimal("-20.00")})
+    p20 = evaluate_shield_deployment(snap, constitution, b20)
+    assert p20.regime == ShieldRegime.DEPLOY_T2
+    assert p20.recommended_deploy_usd == Decimal("2970.00")
 
-    rc3 = cli_main(
-        ["check-rebalance", "--config", str(cfg_copy), "--source", "csv", "--format", "markdown"]
+    # -25% -> T3 (100% of $4,500 = $4,500, preserving 0.5% = $500 operational floor)
+    b25 = b10.model_copy(update={"drawdown_52w_pct": Decimal("-25.00")})
+    p25 = evaluate_shield_deployment(snap, constitution, b25)
+    assert p25.regime == ShieldRegime.DEPLOY_T3
+    assert p25.recommended_deploy_usd == Decimal("4500.00")
+    routed_total = sum((ln.allocated_usd for ln in p25.deployment_lines), Decimal("0"))
+    assert routed_total == Decimal("4500.00")
+
+
+def test_cli_route_dca_and_macro_shield_offline(capsys, tmp_path: Path) -> None:
+    cfg = tmp_path / "constitution.yaml"
+    cfg.write_text(Path("config/investment_constitution.yaml").read_text(encoding="utf-8"))
+
+    rc_dca = main(
+        ["route-dca", "--config", str(cfg), "--source", "csv", "--offline", "--format", "json"]
     )
-    assert rc3 == 0
-    reb_out = capsys.readouterr().out
-    assert "Step A 策略执行与再平衡看板" in reb_out
+    assert rc_dca == 0
+    dca_out = json.loads(capsys.readouterr().out)
+    assert dca_out["active_preset"] == "aggressive_compounder_80_5_15"
+
+    rc_sh = main(
+        ["macro-shield", "--config", str(cfg), "--source", "csv", "--offline", "--format", "json"]
+    )
+    assert rc_sh == 0
+    sh_out = json.loads(capsys.readouterr().out)
+    assert sh_out["regime"] in {r.value for r in ShieldRegime}

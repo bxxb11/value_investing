@@ -1,4 +1,4 @@
-"""Deterministic P0-P4 Portfolio Decision Intelligence engine (PRD §4.2)."""
+"""Deterministic P0-P2 + 4-State Satellite Gate engine (PRD v1.6)."""
 
 from __future__ import annotations
 
@@ -8,45 +8,62 @@ from typing import TYPE_CHECKING
 from investment_agent.analytics.metrics import evaluate_ips_constraints
 from investment_agent.config.constitution import InvestmentConstitution
 from investment_agent.data_sources.sec_edgar import FundamentalSummary
-from investment_agent.diagnostics.models import (
-    DiagnosticsReport,
-    TechnicalRegime,
-    TickerDiagnostic,
-    ValuationRegime,
-)
 from investment_agent.models.domain import AssetType, PortfolioSnapshot
 from investment_agent.pdi.models import (
     ConfidenceLevel,
     FundamentalsStatus,
+    P1Alert,
     PDIAction,
     PDIRecommendation,
     PDIRunResult,
     ResolutionPriority,
-    SentimentSignal,
+    SatelliteGateStatus,
     ThesisRecord,
     ValuationAnchor,
 )
 
 if TYPE_CHECKING:
-    from investment_agent.knowledge.models import ScopedOverride
+    from investment_agent.knowledge.models import DossierSummary, ScopedOverride
+
+
+def _map_dossier_status(raw: str | None) -> FundamentalsStatus:
+    val = (raw or "").strip().lower()
+    if val == "healthy":
+        return FundamentalsStatus.HEALTHY
+    if val == "watch":
+        return FundamentalsStatus.WATCH
+    if val == "deteriorating":
+        return FundamentalsStatus.DETERIORATING
+    if val == "invalidated":
+        return FundamentalsStatus.INVALIDATED
+    return FundamentalsStatus.UNKNOWN
 
 
 def evaluate_portfolio_decisions(
     snapshot: PortfolioSnapshot,
     constitution: InvestmentConstitution,
     *,
+    dossiers: dict[str, DossierSummary] | None = None,
     theses: dict[str, ThesisRecord] | None = None,
     valuations: dict[str, ValuationAnchor] | None = None,
     sector_by_symbol: dict[str, str] | None = None,
-    sentiments: dict[str, SentimentSignal] | None = None,
     peak_nlv: Decimal | None = None,
-    diagnostics: DiagnosticsReport | None = None,
     fundamentals_by_symbol: dict[str, FundamentalSummary] | None = None,
-    max_thesis_age_days: int = 120,
+    max_thesis_age_days: int | None = None,
     overrides: list[ScopedOverride] | None = None,
 ) -> PDIRunResult:
-    """Evaluate holdings using strict P0 -> P1 -> P2 -> P3 -> P4 deterministic priority."""
-    # P0: Data Quality Gate — blocks ALL formal recommendations when critical anomalies exist
+    """Evaluate holdings under PRD v1.6 deterministic rules.
+
+    - P0: Data Quality Gate blocks all formal recommendations on critical anomalies.
+    - P1: Single-stock > 15%, sector cap, cash floor, and prohibited assets emit
+      independent P1Alert banners (never overwriting satellite circuit breakers).
+    - Core ETFs: Never Trim on valuation; DCA follows pure underweight deficit.
+    - Satellite Equities: Completely replaced by 4 locked enum states:
+        1. CIRCUIT_BREAKER_HOLD (SEC Form 12b-25 or Dossier qualitative circuit breaker)
+        2. GRAY_DATA_MISSING (missing/stale dossier or missing buy_zone_price; ends default HEALTHY)
+        3. YELLOW_ANTI_FOMO (valid dossier, current_price >= buy_zone_price)
+        4. GREEN_BUY_ZONE (valid dossier, current_price < buy_zone_price)
+    """
     if not snapshot.dq_report.passed:
         reasons = [f"{issue.code}: {issue.message}" for issue in snapshot.dq_report.critical_issues]
         return PDIRunResult(
@@ -63,14 +80,12 @@ def evaluate_portfolio_decisions(
         peak_nlv=peak_nlv,
     )
     cal = constitution.engine_calibration
+    max_age = max_thesis_age_days if max_thesis_age_days is not None else cal.max_dossier_age_days
+    dossiers_map = {k.upper(): v for k, v in (dossiers or {}).items()}
     theses_map = {k.upper(): v for k, v in (theses or {}).items()}
     val_map = {k.upper(): v for k, v in (valuations or {}).items()}
-    sent_map = {k.upper(): v for k, v in (sentiments or {}).items()}
     sectors_map = {k.upper(): v for k, v in (sector_by_symbol or {}).items()}
     fundamentals_map = {k.upper(): v for k, v in (fundamentals_by_symbol or {}).items()}
-    diag_map: dict[str, TickerDiagnostic] = (
-        {d.symbol.upper(): d for d in diagnostics.diagnostics} if diagnostics else {}
-    )
     prohibited_set: set[str] = (
         constitution.allocation_strategy.prohibited_set()
         if constitution.allocation_strategy is not None
@@ -78,293 +93,251 @@ def evaluate_portfolio_decisions(
     )
     ref_date = snapshot.as_of.date()
 
+    p1_alerts: list[P1Alert] = []
+    if ips_check.cash_floor_breached:
+        p1_alerts.append(
+            P1Alert(
+                symbol="PORTFOLIO",
+                alert_type="CASH_FLOOR",
+                message=(
+                    f"P1 现金底线告警：可用现金 {ips_check.concentration.investable_cash_pct}% "
+                    "低于 IPS 最低底线，优先回补 SGOV。"
+                ),
+            )
+        )
+
     recommendations: list[PDIRecommendation] = []
     for agg in snapshot.aggregated_positions:
         sym = agg.symbol.upper()
         current_price = agg.market_price or Decimal("0")
-        has_thesis = sym in theses_map
-        thesis = theses_map.get(sym, ThesisRecord(symbol=sym, status=FundamentalsStatus.HEALTHY))
+        dossier = dossiers_map.get(sym)
+        thesis = theses_map.get(sym)
         valuation = val_map.get(sym)
-        diag = diag_map.get(sym)
         edgar = fundamentals_map.get(sym)
-        sentiment = sent_map.get(sym, SentimentSignal.UNAVAILABLE)
-        if sentiment == SentimentSignal.UNAVAILABLE and diag is not None:
-            if diag.technicals.technical_regime in {
-                TechnicalRegime.OVERSOLD,
-                TechnicalRegime.WEAK,
-            }:
-                sentiment = SentimentSignal.BEARISH
-            elif diag.technicals.technical_regime in {
-                TechnicalRegime.OVERBOUGHT,
-                TechnicalRegime.STRONG,
-            }:
-                sentiment = SentimentSignal.BULLISH
-            else:
-                sentiment = SentimentSignal.NEUTRAL
         sector = sectors_map.get(sym)
 
+        stock_breached = sym in ips_check.breached_single_stocks
+        sector_breached = bool(sector and sector in ips_check.breached_sectors)
+        is_prohibited = sym in prohibited_set
+
+        item_p1_alerts: list[str] = []
+        if is_prohibited:
+            msg = (
+                f"P1 违禁品清退 ({sym})：杠杆/主题衰减 ETF 严禁持有（0% 红线），"
+                "请评估税务最优路径清仓并转入核心 ETF。"
+            )
+            item_p1_alerts.append(msg)
+            p1_alerts.append(P1Alert(symbol=sym, alert_type="PROHIBITED_ASSET", message=msg))
+        if stock_breached and agg.asset_type == AssetType.EQUITY:
+            msg = (
+                f"P1 单股超限告警 ({sym})：持仓权重 {agg.weight_pct}% 超过 IPS 15% 上限，"
+                "禁止继续加仓并评估分批减仓。"
+            )
+            item_p1_alerts.append(msg)
+            p1_alerts.append(P1Alert(symbol=sym, alert_type="SINGLE_STOCK_CAP", message=msg))
+        if sector_breached and sector:
+            sector_wt = ips_check.breached_sectors[sector]
+            msg = f"P1 行业超限告警 ({sym} / {sector})：行业权重 {sector_wt}% 超过 IPS 上限。"
+            item_p1_alerts.append(msg)
+            p1_alerts.append(P1Alert(symbol=sym, alert_type="SECTOR_CAP", message=msg))
+
+        # --- Branch A: Core / Prohibited ETFs ---
+        if agg.asset_type != AssetType.EQUITY:
+            if is_prohibited:
+                etf_action = PDIAction.EXIT_REVIEW
+                etf_priority = ResolutionPriority.P1
+                etf_rule = "P1_PROHIBITED_ASSET"
+                etf_note = item_p1_alerts[0]
+                etf_evidence = ["命中 IPS 违禁品清单（0% 持仓红线）。"]
+                etf_risks = ["高衰减杠杆或主题炒作 ETF，破坏 15 年复利底线。"]
+                requires_challenge = True
+            else:
+                etf_action = PDIAction.HOLD
+                etf_priority = ResolutionPriority.P3
+                etf_rule = "P3_CORE_ETF_HOLD"
+                etf_note = ""
+                etf_evidence = [
+                    "核心宽基 ETF 保护律：严禁因估值高估触发 Trim，"
+                    "月度 $1,300 定投纯按欠配缺口路由。"
+                ]
+                etf_risks = list(item_p1_alerts) or ["常规市场系统性波动风险。"]
+                requires_challenge = False
+
+            rec = PDIRecommendation(
+                symbol=sym,
+                current_price=current_price,
+                fundamentals_status=FundamentalsStatus.HEALTHY,
+                portfolio_weight_pct=agg.weight_pct,
+                action=etf_action,
+                satellite_gate=None,
+                p1_alerts=item_p1_alerts,
+                resolution_priority=etf_priority,
+                conflict_resolution_note=etf_note,
+                evidence=etf_evidence,
+                core_risks=etf_risks,
+                confidence=ConfidenceLevel.HIGH,
+                re_eval_trigger="月度定投或 5/25 再平衡带突破时复核。",
+                requires_pre_trade_challenge=requires_challenge,
+                rule_code=etf_rule,
+                as_of=snapshot.as_of,
+            )
+            rec = _apply_overrides(
+                rec, overrides, ref_date=ref_date, max_ttl=cal.max_override_ttl_days
+            )
+            recommendations.append(rec)
+            continue
+
+        # --- Branch B: Satellite Equities (Locked 4-State Gate, PRD v1.6.1) ---
         evidence: list[str] = []
-        risks: list[str] = list(thesis.kill_criteria)
-        mos_pct: Decimal | None = None
-        conflict_note = ""
-        rule_code = ""
+        risks: list[str] = list(item_p1_alerts)
+        cb_reasons: list[str] = []
+        pending_unfreeze: list[str] = []
+        missing_reasons: list[str] = []
+        yellow_reasons: list[str] = []
+        pct_confidence = ""
 
-        # Compute P3 base valuation signal first so we know whether P1/P2 overrode it
-        if valuation is None and diag is not None and (
-            diag.valuation.valuation_regime != ValuationRegime.UNKNOWN
-        ):
-            v = diag.valuation
-            if v.valuation_regime == ValuationRegime.UNDERVALUED:
-                p5 = v.pe_5y.percentile if v.pe_5y else None
-                if p5 is not None and p5 <= cal.p3_strong_buy_pe_5y_pct:
-                    p3_action = PDIAction.STRONG_BUY
-                    rule_code = "P3_UNDERVALUED_PE"
-                else:
-                    p3_action = PDIAction.ACCUMULATE
-                    rule_code = "P3_UNDERVALUED_ACCUMULATE"
-            elif v.valuation_regime == ValuationRegime.OVERVALUED:
-                p3_action = PDIAction.TRIM
-                rule_code = "P3_OVERVALUED_PE"
-            else:
-                p3_action = (
-                    PDIAction.ACCUMULATE if agg.asset_type == AssetType.ETF else PDIAction.HOLD
+        # 1. Automated SEC EDGAR Form 12b-25 late-filing check (highest-priority circuit breaker)
+        if edgar is not None and (edgar.has_12b25_late_filing or edgar.form_12b25_alerts):
+            cb_reasons.extend(
+                edgar.form_12b25_alerts or ["SEC EDGAR 检测到 Form 12b-25 延迟财报披露"]
+            )
+        if edgar is not None and edgar.hard_red_flags:
+            risks.extend(edgar.hard_red_flags)
+
+        # 2. Dossier Frontmatter Contract check (PRD v1.6.1 / Skill v1.2.1)
+        if dossier is not None:
+            effective_status = _map_dossier_status(dossier.status)
+            buy_zone_price = dossier.buy_zone_price
+            reviewed_date = dossier.last_reviewed
+            pct_confidence = dossier.percentile_confidence.strip().upper() or "MISSING"
+            if dossier.circuit_breaker_flags:
+                cb_reasons.extend(dossier.circuit_breaker_flags)
+            if dossier.pending_unfreeze_conditions:
+                pending_unfreeze = [c.condition for c in dossier.pending_unfreeze_conditions]
+                cb_reasons.append(
+                    "存在未解除的对称解封条件：" + "；".join(pending_unfreeze)
                 )
-                rule_code = "P3_FAIR_DCA" if agg.asset_type == AssetType.ETF else "P3_FAIR_HOLD"
-            confidence = ConfidenceLevel(diag.confidence.value)
-            evidence.append(
-                f"Dynamic P3 Valuation ({v.valuation_regime.value}): "
-                f"TTM P/E={v.trailing_pe}, Fwd P/E={v.forward_pe}, 名义 ERP (^TNX)={v.erp_pct}%."
-            )
-            re_eval = "Re-evaluate on next daily diagnostics refresh or 5Y/10Y P/E regime shift."
-        elif valuation is None:
-            p3_action = PDIAction.HOLD
-            rule_code = "P3_UNANCHORED_HOLD"
-            confidence = ConfidenceLevel.LOW
-            evidence.append("Valuation anchor not yet configured; defaulting to Hold.")
-            re_eval = "Set Bear/Base/Bull valuation anchor in companion sheet or YAML."
+            if (
+                effective_status == FundamentalsStatus.INVALIDATED
+                or dossier.research_signal == "CIRCUIT_BREAKER_HOLD"
+            ):
+                cb_reasons.append("标的档案标记为 CIRCUIT_BREAKER_HOLD / INVALIDATED")
+            if dossier.profit_engine:
+                evidence.append(f"真实利润引擎：{dossier.profit_engine}")
+            if dossier.research_signal == "YELLOW_ANTI_FOMO":
+                yellow_reasons.append(
+                    "AI 投研层标记 YELLOW_ANTI_FOMO（交叉背离 / 绝对合理性 / 周期高位 / 防抖带）"
+                )
+        elif thesis is not None:
+            effective_status = thesis.status
+            buy_zone_price = valuation.bear_value if valuation is not None else None
+            reviewed_date = thesis.last_reviewed or thesis.as_of
+            pct_confidence = "HIGH" if buy_zone_price is not None else "MISSING"
+            if thesis.status == FundamentalsStatus.INVALIDATED:
+                cb_reasons.append("ThesisRecord 状态为 INVALIDATED（核心投资逻辑已证伪）")
+            if thesis.kill_criteria:
+                risks.extend(thesis.kill_criteria)
         else:
-            if valuation.base_value > Decimal("0") and current_price > Decimal("0"):
-                mos_pct = (
-                    ((valuation.base_value - current_price) / valuation.base_value) * Decimal("100")
-                ).quantize(Decimal("0.01"))
-            if current_price <= valuation.bear_value:
-                p3_action = PDIAction.STRONG_BUY
-                rule_code = "P3_ANCHOR_BELOW_BEAR"
-            elif current_price <= valuation.base_value:
-                p3_action = PDIAction.ACCUMULATE
-                rule_code = "P3_ANCHOR_BELOW_BASE"
-            elif current_price <= valuation.bull_value:
-                p3_action = PDIAction.HOLD
-                rule_code = "P3_ANCHOR_FAIR"
-            else:
-                p3_action = PDIAction.TRIM
-                rule_code = "P3_ANCHOR_ABOVE_BULL"
+            effective_status = FundamentalsStatus.UNKNOWN
+            buy_zone_price = None
+            reviewed_date = None
+            pct_confidence = "MISSING"
+            missing_reasons.append(f"缺少标的档案 knowledge/dossiers/{sym}.md")
 
-            confidence = (
-                ConfidenceLevel.LOW if valuation.assumptions_stale else ConfidenceLevel.HIGH
-            )
-            evidence.append(
-                f"Price ${current_price} vs Bear/Base/Bull "
-                f"${valuation.bear_value}/${valuation.base_value}/${valuation.bull_value} "
-                f"(MoS={mos_pct}%)."
-            )
-            re_eval = (
-                f"Re-evaluate if price crosses Bear (${valuation.bear_value}) or "
-                f"Bull (${valuation.bull_value}) or next quarterly earnings."
-            )
-
-        action = p3_action
-        priority = ResolutionPriority.P3
-        effective_status = thesis.status
-
-        # P3 Core ETF protection (PRD v1.4 §6.1): never Trim a core ETF solely on P/E multiples
-        if (
-            agg.asset_type == AssetType.ETF
-            and sym not in prohibited_set
-            and p3_action == PDIAction.TRIM
-        ):
-            action = PDIAction.HOLD
-            rule_code = "P3_CORE_ETF_PROTECTION"
-            conflict_note = (
-                f"Core ETF P3 protection: {sym} high valuation reduces monthly DCA multiplier "
-                f"to {cal.dca_overvalued_multiplier}x instead of triggering a taxable Trim."
-            )
-
-        # P2: Pragmatic Equity Vigil (Code Audit #3) — ThesisRecord freshness + SEC EDGAR filings
-        assumptions_stale = bool(valuation is not None and valuation.assumptions_stale)
-        p2_stale_reasons: list[str] = []
-        edgar_red_flags: list[str] = []
-
-        if agg.asset_type == AssetType.EQUITY:
-            reviewed_date = (thesis.last_reviewed or thesis.as_of) if has_thesis else None
-            if not has_thesis:
-                p2_stale_reasons.append("missing ThesisRecord")
-            elif reviewed_date is None:
-                p2_stale_reasons.append("ThesisRecord missing last_reviewed/as_of date")
+        # Freshness, valid_until & percentile_confidence checks
+        if dossier is not None or thesis is not None:
+            if reviewed_date is None:
+                missing_reasons.append("档案缺少 last_reviewed 复核日期")
             else:
                 age_days = (ref_date - reviewed_date).days
-                if age_days > max_thesis_age_days:
-                    p2_stale_reasons.append(
-                        f"ThesisRecord last_reviewed {reviewed_date.isoformat()} "
-                        f"is {age_days}d old (> {max_thesis_age_days}d)"
+                if age_days > max_age:
+                    missing_reasons.append(
+                        f"档案已过期（last_reviewed={reviewed_date.isoformat()}，"
+                        f"距今 {age_days} 天 > {max_age} 天）"
                     )
                 if (
                     edgar is not None
                     and edgar.filed_date is not None
                     and reviewed_date < edgar.filed_date
                 ):
-                    p2_stale_reasons.append(
-                        f"ThesisRecord ({reviewed_date.isoformat()}) predates latest SEC "
-                        f"{edgar.filing_form or 'filing'} ({edgar.filed_date.isoformat()})"
+                    missing_reasons.append(
+                        f"档案复核日 ({reviewed_date.isoformat()}) 早于最新 SEC "
+                        f"{edgar.filing_form or '10-K/10-Q'} ({edgar.filed_date.isoformat()})"
                     )
-            if edgar is not None and edgar.stale:
-                filed_str = edgar.filed_date.isoformat() if edgar.filed_date else "unknown"
-                p2_stale_reasons.append(f"SEC EDGAR filing stale (last filed {filed_str})")
-            if edgar is not None and edgar.hard_red_flags:
-                edgar_red_flags.extend(edgar.hard_red_flags)
+            if (
+                dossier is not None
+                and dossier.valid_until is not None
+                and ref_date > dossier.valid_until
+            ):
+                missing_reasons.append(
+                    f"档案已超过 valid_until ({dossier.valid_until.isoformat()})"
+                )
+            if pct_confidence == "MISSING":
+                missing_reasons.append("percentile_confidence=MISSING（缺少精确历史分位序列）")
+            elif pct_confidence == "LOW":
+                yellow_reasons.append(
+                    "percentile_confidence=LOW（有效动态窗口 < 12 季度，禁止自动亮绿灯）"
+                )
+            elif buy_zone_price is None or buy_zone_price <= Decimal("0"):
+                missing_reasons.append("档案缺少 buy_zone_price（动态窗口 30% 分位对应买入价）")
+        if current_price <= Decimal("0"):
+            missing_reasons.append("缺少当前实时市价")
 
-        if p2_stale_reasons:
-            assumptions_stale = True
+        # Strict 1->4 priority (PRD v1.6.1):
+        # 1. CIRCUIT_BREAKER_HOLD > 2. GRAY_DATA_MISSING > 3. YELLOW_ANTI_FOMO > 4. GREEN_BUY_ZONE
+        assumptions_stale = bool(missing_reasons)
+        if cb_reasons:
+            gate = SatelliteGateStatus.CIRCUIT_BREAKER_HOLD
+            priority = ResolutionPriority.P2
+            rule_code = "NODE3_CIRCUIT_BREAKER_HOLD"
+            confidence = ConfidenceLevel.HIGH
+            conflict_note = "一票否决熔断（防接飞刀）：" + "；".join(cb_reasons)
+            risks.extend(cb_reasons)
+            re_eval = (
+                "必须逐条核验 unfreeze_conditions 全部 cleared 后方可解封，"
+                "严禁仅凭股价反弹解除熔断。"
+            )
+            requires_challenge = True
+        elif missing_reasons:
+            gate = SatelliteGateStatus.GRAY_DATA_MISSING
+            priority = ResolutionPriority.P2
+            rule_code = "NODE3_GRAY_DATA_MISSING"
             confidence = ConfidenceLevel.LOW
-            risks.append("P2 Staleness check: " + "; ".join(p2_stale_reasons) + ".")
-
-        if edgar_red_flags:
-            if effective_status == FundamentalsStatus.HEALTHY:
-                effective_status = FundamentalsStatus.WATCH
-            risks.extend(edgar_red_flags)
-            risks.append(
-                "触发 5 格体检卡复核提醒：核验赚钱引擎（营收/FCF）、护城河、"
-                "资产负债安全垫、估值锚与 Kill Criteria。"
-            )
-
-        # P2: Fundamental thesis validity, hard red flags & stale assumptions (PRD §4.2 & §5.2)
-        if effective_status in {FundamentalsStatus.INVALIDATED, FundamentalsStatus.DETERIORATING}:
-            if effective_status == FundamentalsStatus.INVALIDATED:
-                action = PDIAction.EXIT_REVIEW
-                priority = ResolutionPriority.P2
-                rule_code = "P2_THESIS_INVALIDATED"
-                conflict_note = (
-                    f"P2 Fundamental override: thesis invalidated; blocked {p3_action.value} "
-                    "and forced Exit / Review regardless of valuation."
-                )
-            elif p3_action in {PDIAction.STRONG_BUY, PDIAction.ACCUMULATE}:
-                action = PDIAction.HOLD
-                priority = ResolutionPriority.P2
-                rule_code = "P2_FUNDAMENTALS_DETERIORATING"
-                conflict_note = (
-                    "P2 Fundamental guardrail: deteriorating fundamentals "
-                    f"blocked {p3_action.value}."
-                )
-            risks.append(f"Fundamentals status is {effective_status.value}.")
-        elif edgar_red_flags or assumptions_stale:
-            if edgar_red_flags and effective_status == FundamentalsStatus.WATCH:
-                priority = ResolutionPriority.P2
-                rule_code = "P2_SEC_EDGAR_WATCH"
-                if action == PDIAction.STRONG_BUY:
-                    action = PDIAction.ACCUMULATE
-                    conflict_note = (
-                        "P2 SEC EDGAR red-flag vigil: downgraded fundamentals to WATCH and "
-                        "capped Strong Buy to Accumulate pending 5-card thesis checkup."
-                    )
-                elif not conflict_note:
-                    conflict_note = (
-                        "P2 SEC EDGAR red-flag vigil: downgraded fundamentals to WATCH; "
-                        "complete 5-card thesis checkup before adding."
-                    )
-            elif assumptions_stale and action == PDIAction.STRONG_BUY:
-                action = PDIAction.ACCUMULATE
-                priority = ResolutionPriority.P2
-                rule_code = "P2_ASSUMPTIONS_STALE"
-                detail = (
-                    "; ".join(p2_stale_reasons)
-                    if p2_stale_reasons
-                    else "valuation assumptions are stale"
-                )
-                conflict_note = (
-                    f"P2 Staleness guardrail (PRD §5.2): {detail}; "
-                    "capped Strong Buy to Accumulate until thesis/financials refresh."
-                )
-            if valuation is not None and valuation.assumptions_stale:
-                risks.append("Valuation based on historical/stale assumptions.")
-
-        # P1: Hard IPS constraints (prohibited assets, single-stock cap, sector cap, cash floor)
-        stock_breached = sym in ips_check.breached_single_stocks
-        sector_breached = bool(sector and sector in ips_check.breached_sectors)
-        cash_breached = ips_check.cash_floor_breached
-
-        if sym in prohibited_set:
-            action = PDIAction.EXIT_REVIEW
-            priority = ResolutionPriority.P1
-            rule_code = "P1_PROHIBITED_ASSET"
-            conflict_note = (
-                f"P1 Prohibited asset ({sym}): zero-allocation policy for leveraged/thematic "
-                "decay ETFs; evaluate tax-aware exit."
-            )
-            risks.append("Prohibited high-decay or thematic-hype ETF under IPS v1.1.")
-        elif (stock_breached or sector_breached or cash_breached) and action in {
-            PDIAction.STRONG_BUY,
-            PDIAction.ACCUMULATE,
-        }:
-            reasons: list[str] = []
-            if stock_breached and agg.asset_type == AssetType.EQUITY:
-                reasons.append(f"single-stock weight {agg.weight_pct}% exceeds IPS cap")
-            if sector_breached and sector:
-                sector_wt = ips_check.breached_sectors[sector]
-                reasons.append(f"sector '{sector}' weight {sector_wt}% exceeds IPS cap")
-            if cash_breached:
-                reasons.append(
-                    f"investable cash {ips_check.concentration.investable_cash_pct}% below floor"
-                )
-            if reasons:
-                pre_p1_action = action
-                action = PDIAction.HOLD
-                priority = ResolutionPriority.P1
-                rule_code = (
-                    "P1_SINGLE_STOCK_CAP"
-                    if stock_breached
-                    else ("P1_SECTOR_CAP" if sector_breached else "P1_CASH_FLOOR")
-                )
-                conflict_note = (
-                    f"P1 IPS veto: downgraded {pre_p1_action.value} to Hold because "
-                    + "; ".join(reasons)
-                    + "."
-                )
-                risks.extend(reasons)
-        elif (
-            stock_breached
-            and action != PDIAction.EXIT_REVIEW
-            and action in {PDIAction.HOLD, PDIAction.TRIM}
-        ):
-            action = PDIAction.TRIM
-            priority = ResolutionPriority.P1
-            rule_code = "P1_SINGLE_STOCK_CAP"
-            conflict_note = (
-                f"P1 Concentration trim signal: {sym} weight {agg.weight_pct}% exceeds IPS cap."
-            )
-
-        # P4: Auxiliary sentiment — never overrides P1-P3; informs Pre-Trade Challenge & pacing
-        requires_challenge = bool(edgar_red_flags) or action in {
-            PDIAction.STRONG_BUY,
-            PDIAction.TRIM,
-            PDIAction.EXIT_REVIEW,
-        }
-        if sentiment == SentimentSignal.BULLISH and action in {
-            PDIAction.STRONG_BUY,
-            PDIAction.ACCUMULATE,
-        }:
+            conflict_note = "缺一手数据或档案过期，拒绝亮灯：" + "；".join(missing_reasons)
+            risks.extend(missing_reasons)
+            re_eval = f"请运行 AI Skill v1.2.1 体检并更新 knowledge/dossiers/{sym}.md。"
             requires_challenge = True
-            evidence.append(
-                "P4 Sentiment note: bullish momentum — verify thesis discipline against FOMO."
+        elif yellow_reasons or (buy_zone_price is not None and current_price >= buy_zone_price):
+            gate = SatelliteGateStatus.YELLOW_ANTI_FOMO
+            priority = ResolutionPriority.P3
+            rule_code = "NODE3_YELLOW_ANTI_FOMO"
+            confidence = (
+                ConfidenceLevel.MEDIUM if pct_confidence == "LOW" else ConfidenceLevel.HIGH
             )
-        elif sentiment == SentimentSignal.BEARISH and action in {
-            PDIAction.HOLD,
-            PDIAction.TRIM,
-            PDIAction.EXIT_REVIEW,
-        }:
-            requires_challenge = True
-            evidence.append(
-                "P4 Sentiment note: bearish sentiment — separate price panic from thesis drift."
+            if buy_zone_price is not None and current_price >= buy_zone_price:
+                yellow_reasons.append(
+                    f"当前价 ${current_price} >= 动态窗口 30% 分位买入线 ${buy_zone_price}"
+                )
+            conflict_note = "拦截追涨 / 观察区：" + "；".join(yellow_reasons)
+            evidence.append(conflict_note)
+            re_eval = (
+                f"价格回落至 ${buy_zone_price} 以下或下次季报复核后重评。"
+                if buy_zone_price is not None
+                else "待有效窗口满 12 季度或下次季报复核后重评。"
             )
+            requires_challenge = False
+        else:
+            gate = SatelliteGateStatus.GREEN_BUY_ZONE
+            priority = ResolutionPriority.P3
+            rule_code = "NODE3_GREEN_BUY_ZONE"
+            confidence = ConfidenceLevel.HIGH
+            conflict_note = ""
+            evidence.append(
+                f"当前价 ${current_price} < 动态窗口 30% 分位买入线 ${buy_zone_price}，"
+                "无熔断且 HIGH 置信档案有效，允许分批建仓/长持。"
+            )
+            re_eval = "下次季报发布后或价格涨破买入线时复核。"
+            requires_challenge = bool(item_p1_alerts)
 
         rec = PDIRecommendation(
             symbol=sym,
@@ -372,15 +345,19 @@ def evaluate_portfolio_decisions(
             bear_value=valuation.bear_value if valuation else None,
             base_value=valuation.base_value if valuation else None,
             bull_value=valuation.bull_value if valuation else None,
-            margin_of_safety_pct=mos_pct,
+            buy_zone_price=buy_zone_price,
+            percentile_confidence=pct_confidence,
             fundamentals_status=effective_status,
-            sentiment=sentiment,
             portfolio_weight_pct=agg.weight_pct,
-            action=action,
+            action=None,
+            satellite_gate=gate,
+            circuit_breaker_reasons=cb_reasons,
+            unfreeze_conditions=pending_unfreeze,
+            p1_alerts=item_p1_alerts,
             resolution_priority=priority,
             conflict_resolution_note=conflict_note,
             evidence=evidence,
-            core_risks=risks or ["No material risks logged; verify quarterly filings."],
+            core_risks=risks or ["定期跟踪季报与 5 格体检卡。"],
             confidence=confidence,
             re_eval_trigger=re_eval,
             requires_pre_trade_challenge=requires_challenge,
@@ -388,37 +365,46 @@ def evaluate_portfolio_decisions(
             rule_code=rule_code,
             as_of=snapshot.as_of,
         )
-
-        # Read-only ScopedOverride evaluation: never alters objective P0-P4 action
-        if overrides:
-            from investment_agent.knowledge.overrides import evaluate_override_for_recommendation
-
-            for ov in overrides:
-                if ov.symbol != sym:
-                    continue
-                ev = evaluate_override_for_recommendation(
-                    ov,
-                    rec,
-                    as_of_date=ref_date,
-                    max_ttl_days=cal.max_override_ttl_days,
-                )
-                if ev.is_suppressed:
-                    rec = rec.model_copy(
-                        update={
-                            "active_override_id": ev.override_id,
-                            "override_status_note": ev.note,
-                        }
-                    )
-                    break
-                if ev.note:
-                    rec = rec.model_copy(update={"override_status_note": ev.note})
-
+        rec = _apply_overrides(rec, overrides, ref_date=ref_date, max_ttl=cal.max_override_ttl_days)
         recommendations.append(rec)
 
     return PDIRunResult(
         as_of=snapshot.as_of,
         blocked_by_dq=False,
         ips_warnings=ips_check.warnings,
+        p1_alerts=p1_alerts,
         drawdown_review_triggered=ips_check.drawdown_review_triggered,
         recommendations=recommendations,
     )
+
+
+def _apply_overrides(
+    rec: PDIRecommendation,
+    overrides: list[ScopedOverride] | None,
+    *,
+    ref_date,
+    max_ttl: int,
+) -> PDIRecommendation:
+    if not overrides:
+        return rec
+    from investment_agent.knowledge.overrides import evaluate_override_for_recommendation
+
+    for ov in overrides:
+        if ov.symbol != rec.symbol:
+            continue
+        ev = evaluate_override_for_recommendation(
+            ov,
+            rec,
+            as_of_date=ref_date,
+            max_ttl_days=max_ttl,
+        )
+        if ev.is_suppressed:
+            return rec.model_copy(
+                update={
+                    "active_override_id": ev.override_id,
+                    "override_status_note": ev.note,
+                }
+            )
+        if ev.note:
+            rec = rec.model_copy(update={"override_status_note": ev.note})
+    return rec

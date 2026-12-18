@@ -40,7 +40,10 @@ def test_load_repo_constitution_v1_confirmed_values() -> None:
     assert constitution.allocation_strategy is not None
     shield = constitution.allocation_strategy.shield_deployment
     assert shield.enabled is True
-    assert shield.mode == "static_5pct"
+    assert shield.t1_drawdown_pct == Decimal("-15")
+    assert shield.t2_drawdown_pct == Decimal("-20")
+    assert shield.t3_drawdown_pct == Decimal("-25")
+    assert shield.min_operational_floor_pct == Decimal("0.5")
     assert shield.deployment_routing == "core_etf_routing"
 
 

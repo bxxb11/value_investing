@@ -1,4 +1,4 @@
-"""Pydantic models for Step A flexible DCA routing and 5/25 threshold rebalancing."""
+"""Models for Step A pure-deficit DCA, 5/25 rebalancing, and 52W shield (PRD v1.6)."""
 
 from __future__ import annotations
 
@@ -7,8 +7,6 @@ from decimal import Decimal
 from enum import StrEnum
 
 from pydantic import BaseModel, Field
-
-from investment_agent.data_sources.macro_signals import MacroTriFactorSnapshot
 
 
 class SleeveDriftStatus(StrEnum):
@@ -20,13 +18,26 @@ class SleeveDriftStatus(StrEnum):
 
 
 class ShieldRegime(StrEnum):
-    """Scheme 5+3 Tri-Factor SGOV Shield operating state."""
+    """Minimalist 52-week drawdown SGOV Shield operating state (PRD v1.6)."""
 
     NORMAL_HOLD = "NORMAL_HOLD"
     REFILL_SHIELD = "REFILL_SHIELD"
     RECOVERY_HOLD = "RECOVERY_HOLD"
     DEPLOY_T1 = "DEPLOY_T1"
     DEPLOY_T2 = "DEPLOY_T2"
+    DEPLOY_T3 = "DEPLOY_T3"
+
+
+class BenchmarkDrawdownSnapshot(BaseModel):
+    """52-week drawdown observation for the benchmark ETF (e.g. VOO)."""
+
+    as_of: datetime
+    benchmark_symbol: str = "VOO"
+    current_price: Decimal | None = None
+    high_52w: Decimal | None = None
+    drawdown_52w_pct: Decimal | None = None
+    source: str = "yfinance"
+    warnings: list[str] = Field(default_factory=list)
 
 
 class DCARoutingLine(BaseModel):
@@ -36,19 +47,17 @@ class DCARoutingLine(BaseModel):
     target_pct: Decimal
     actual_pct: Decimal
     deficit_pct: Decimal
-    regime_multiplier: Decimal = Decimal("1.00")
-    regime_note: str = "Neutral (1.00x)"
     allocated_usd: Decimal
 
 
 class ShieldDeploymentPlan(BaseModel):
-    """Deterministic Scheme 5+3 tri-factor SGOV shield evaluation and crisis routing plan."""
+    """Deterministic 52-week drawdown SGOV shield evaluation and crisis routing plan."""
 
     as_of: datetime
     execution_mode: str = "RECOMMEND_ONLY"
     enabled: bool = True
     regime: ShieldRegime
-    macro_signals: MacroTriFactorSnapshot
+    benchmark: BenchmarkDrawdownSnapshot
     shield_target_pct: Decimal
     shield_actual_pct: Decimal
     operational_floor_pct: Decimal
@@ -59,22 +68,22 @@ class ShieldDeploymentPlan(BaseModel):
     refill_gate_open: bool = True
     refill_paused: bool = False
     triggered_conditions: list[str] = Field(default_factory=list)
-    suppressed_conditions: list[str] = Field(default_factory=list)
     deployment_lines: list[DCARoutingLine] = Field(default_factory=list)
     headline: str = ""
     notes: list[str] = Field(default_factory=list)
 
     @property
     def is_actionable_deployment(self) -> bool:
-        """Return True when T1/T2 crisis deployment is active with positive deployable capital."""
+        """Return True when T1/T2/T3 drawdown deployment is active with positive capital."""
         return (
-            self.regime in {ShieldRegime.DEPLOY_T1, ShieldRegime.DEPLOY_T2}
+            self.regime
+            in {ShieldRegime.DEPLOY_T1, ShieldRegime.DEPLOY_T2, ShieldRegime.DEPLOY_T3}
             and self.recommended_deploy_usd > Decimal("0")
         )
 
 
 class DCARoutingPlan(BaseModel):
-    """Deterministic monthly DCA routing output (PRD v1.4 §5.1 + Scheme 5+3 Shield)."""
+    """Deterministic monthly pure-deficit DCA routing output (PRD v1.6)."""
 
     as_of: datetime
     active_preset: str
@@ -101,7 +110,7 @@ class RebalanceSleeveCheck(BaseModel):
 
 
 class RebalanceReport(BaseModel):
-    """Portfolio-wide 5/25 rebalancing and prohibited-asset check (PRD v1.4 §5.2)."""
+    """Portfolio-wide 5/25 rebalancing and prohibited-asset check."""
 
     as_of: datetime
     active_preset: str

@@ -13,10 +13,12 @@ from pydantic import BaseModel, Field
 _DEFAULT_USER_AGENT = "PersonalInvestmentAgent/0.1 (contact@example.com)"
 _SEC_TICKERS_URL = "https://www.sec.gov/files/company_tickers.json"
 _SEC_FACTS_URL_TMPL = "https://data.sec.gov/api/xbrl/companyfacts/CIK{cik}.json"
+_SEC_SUBMISSIONS_URL_TMPL = "https://data.sec.gov/submissions/CIK{cik}.json"
+_FORM_12B25_TYPES = frozenset({"NT 10-K", "NT 10-Q", "NT 10-K/A", "NT 10-Q/A", "NT 20-F", "12B-25"})
 
 
 class FundamentalSummary(BaseModel):
-    """Normalized fundamental snapshot extracted from SEC EDGAR XBRL facts."""
+    """Normalized fundamental snapshot extracted from SEC EDGAR XBRL facts & submissions."""
 
     symbol: str
     cik: str | None = None
@@ -36,6 +38,8 @@ class FundamentalSummary(BaseModel):
     recent_quarterly_fcf: list[Decimal] = Field(default_factory=list)
     consecutive_negative_fcf_quarters: int = 0
     hard_red_flags: list[str] = Field(default_factory=list)
+    form_12b25_alerts: list[str] = Field(default_factory=list)
+    has_12b25_late_filing: bool = False
 
 
 def _latest_usd_fact(
@@ -233,8 +237,39 @@ def parse_company_facts(
     )
 
 
+def parse_recent_submissions_12b25(
+    submissions_payload: dict[str, Any],
+    *,
+    reference_date: date | None = None,
+    lookback_days: int = 365,
+) -> list[str]:
+    """Detect recent SEC Form 12b-25 late-filing notices (NT 10-K / NT 10-Q)."""
+    recent = submissions_payload.get("filings", {}).get("recent", {})
+    forms = recent.get("form") or []
+    filing_dates = recent.get("filingDate") or []
+    ref = reference_date or date.today()
+    alerts: list[str] = []
+
+    for idx, raw_form in enumerate(forms):
+        form = str(raw_form or "").strip().upper()
+        if form not in _FORM_12B25_TYPES:
+            continue
+        raw_dt = filing_dates[idx] if idx < len(filing_dates) else ""
+        try:
+            filed_dt = date.fromisoformat(str(raw_dt)[:10])
+        except ValueError:
+            continue
+        age_days = (ref - filed_dt).days
+        if 0 <= age_days <= lookback_days:
+            alerts.append(
+                f"SEC Form 12b-25 延迟财报披露（{form}，申报日 {filed_dt.isoformat()}，"
+                f"距今 {age_days} 天）"
+            )
+    return alerts
+
+
 class SecEdgarClient:
-    """HTTP client for SEC EDGAR ticker->CIK lookup and companyfacts retrieval."""
+    """HTTP client for SEC EDGAR ticker->CIK lookup, companyfacts, and submissions (Form 12b-25)."""
 
     def __init__(
         self,
@@ -250,20 +285,40 @@ class SecEdgarClient:
     def _headers(self) -> dict[str, str]:
         return {"User-Agent": self.user_agent, "Accept": "application/json"}
 
+    def _get_json(self, url: str, timeout: float = 20.0) -> dict[str, Any]:
+        if self._client is not None:
+            resp = self._client.get(url, headers=self._headers(), timeout=timeout)
+        else:
+            with httpx.Client(timeout=timeout) as client:
+                resp = client.get(url, headers=self._headers())
+        resp.raise_for_status()
+        data = resp.json()
+        return data if isinstance(data, dict) else {}
+
     def lookup_cik(self, symbol: str) -> str | None:
         target = symbol.strip().upper().replace(".", "-")
-        if self._client is not None:
-            resp = self._client.get(_SEC_TICKERS_URL, headers=self._headers(), timeout=15.0)
-        else:
-            with httpx.Client(timeout=15.0) as client:
-                resp = client.get(_SEC_TICKERS_URL, headers=self._headers())
-        resp.raise_for_status()
-        payload = resp.json()
+        payload = self._get_json(_SEC_TICKERS_URL, timeout=15.0)
         for entry in payload.values():
             ticker = str(entry.get("ticker", "")).upper()
             if ticker in {symbol.strip().upper(), target}:
                 return str(entry["cik_str"]).zfill(10)
         return None
+
+    def fetch_12b25_alerts(
+        self,
+        cik: str,
+        *,
+        reference_date: date | None = None,
+        lookback_days: int = 365,
+    ) -> list[str]:
+        """Fetch SEC submissions JSON for ``cik`` and return recent Form 12b-25 alerts."""
+        url = _SEC_SUBMISSIONS_URL_TMPL.format(cik=cik.zfill(10))
+        payload = self._get_json(url, timeout=15.0)
+        return parse_recent_submissions_12b25(
+            payload,
+            reference_date=reference_date,
+            lookback_days=lookback_days,
+        )
 
     def fetch_fundamental_summary(
         self,
@@ -276,16 +331,22 @@ class SecEdgarClient:
         if not resolved_cik:
             return FundamentalSummary(symbol=symbol.upper(), stale=True)
 
-        url = _SEC_FACTS_URL_TMPL.format(cik=resolved_cik)
-        if self._client is not None:
-            resp = self._client.get(url, headers=self._headers(), timeout=20.0)
-        else:
-            with httpx.Client(timeout=20.0) as client:
-                resp = client.get(url, headers=self._headers())
-        resp.raise_for_status()
-        return parse_company_facts(
+        facts_url = _SEC_FACTS_URL_TMPL.format(cik=resolved_cik)
+        summary = parse_company_facts(
             symbol,
-            resp.json(),
+            self._get_json(facts_url, timeout=20.0),
             cik=resolved_cik,
             reference_date=reference_date,
         )
+        try:
+            alerts_12b25 = self.fetch_12b25_alerts(resolved_cik, reference_date=reference_date)
+        except Exception:
+            alerts_12b25 = []
+        if alerts_12b25:
+            summary = summary.model_copy(
+                update={
+                    "form_12b25_alerts": alerts_12b25,
+                    "has_12b25_late_filing": True,
+                }
+            )
+        return summary

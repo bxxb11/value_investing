@@ -17,10 +17,13 @@ from pydantic import BaseModel
 
 from investment_agent.config.constitution import InvestmentConstitution
 from investment_agent.decisions.journal import DecisionLog, DecisionState
-from investment_agent.diagnostics.formatter import format_diagnostics_markdown
-from investment_agent.diagnostics.models import DiagnosticsReport
 from investment_agent.models.domain import PortfolioSnapshot
-from investment_agent.pdi.models import PDIAction, PDIRecommendation, PDIRunResult
+from investment_agent.pdi.models import (
+    PDIAction,
+    PDIRecommendation,
+    PDIRunResult,
+    SatelliteGateStatus,
+)
 from investment_agent.quality.gate import find_stale_broker_snapshots
 from investment_agent.strategy import (
     DCARoutingPlan,
@@ -80,15 +83,23 @@ def _select_core_symbols(
     return ordered, set(core_etfs)
 
 
-def _action_badge_style(action: PDIAction) -> tuple[str, str]:
-    """Return (background_hex, text_hex) for a PDI action pill."""
-    if action == PDIAction.STRONG_BUY:
+def _action_badge_style(rec: PDIRecommendation) -> tuple[str, str]:
+    """Return (background_hex, text_hex) for a 4-state satellite gate or ETF action pill."""
+    if rec.satellite_gate is not None:
+        if rec.satellite_gate == SatelliteGateStatus.GREEN_BUY_ZONE:
+            return "#DCFCE7", "#166534"
+        if rec.satellite_gate == SatelliteGateStatus.YELLOW_ANTI_FOMO:
+            return "#FEF3C7", "#92400E"
+        if rec.satellite_gate == SatelliteGateStatus.CIRCUIT_BREAKER_HOLD:
+            return "#FEE2E2", "#991B1B"
+        return "#E2E8F0", "#475569"  # GRAY_DATA_MISSING
+    if rec.action == PDIAction.STRONG_BUY:
         return "#DCFCE7", "#166534"
-    if action == PDIAction.ACCUMULATE:
+    if rec.action == PDIAction.ACCUMULATE:
         return "#DBEAFE", "#1E40AF"
-    if action == PDIAction.TRIM:
+    if rec.action == PDIAction.TRIM:
         return "#FEF3C7", "#92400E"
-    if action == PDIAction.EXIT_REVIEW:
+    if rec.action == PDIAction.EXIT_REVIEW:
         return "#FEE2E2", "#991B1B"
     return "#F1F5F9", "#334155"
 
@@ -103,12 +114,10 @@ def _concise_rec_note(rec: PDIRecommendation) -> str:
         if len(note) > 85:
             return note[:82] + "..."
         return note
-    if rec.margin_of_safety_pct is not None:
-        return f"安全边际 {rec.margin_of_safety_pct}%（Base ${rec.base_value}）"
+    if rec.buy_zone_price is not None:
+        return f"30% 分位买入线 ${rec.buy_zone_price}"
     if rec.evidence:
         first = rec.evidence[0]
-        if "Valuation anchor not yet configured" in first:
-            return "未配估值锚点，常规持有"
         return first[:82] + ("..." if len(first) > 85 else "")
     return "常规持有"
 
@@ -140,21 +149,19 @@ def _build_discipline_note(
 ) -> str:
     if shield_plan is not None and shield_plan.is_actionable_deployment:
         return (
-            "危机部署纪律：宏观三因子已触发护盾释放，按计划分批将 SGOV 资金切入低配 Core ETF，"
+            "阶梯抄底纪律：52W 回撤已触及 SGOV 释放档位，按计划分批买入欠配核心 ETF，"
             "切忌临场犹豫或追逐题材股。"
         )
     if shield_plan is not None:
-        m = shield_plan.macro_signals
-        dd = m.benchmark_drawdown_pct
-        vix = m.vix
-        if (dd is not None and dd <= Decimal("-8.0")) or (vix is not None and vix >= Decimal("22")):
+        dd = shield_plan.benchmark.drawdown_52w_pct
+        if dd is not None and dd <= Decimal("-10.0"):
             return (
-                "高波动纪律提示：当前市场波动放大（VOO 接近观察线或 VIX 偏高），"
-                "请将价格波动与基本面变质区分开，严格遵守 P0–P4 优先级，不在情绪驱动下盲目调仓。"
+                "高波动纪律提示：基准 ETF 52W 回撤已超 10%，尚未触及 15% 抄底线；"
+                "请保持定力，严格遵守纯欠配定投纪律，不提前打光 SGOV 弹药。"
             )
     if pdi_result.drawdown_review_triggered:
         return "回撤复盘纪律：已触发组合回撤检查阈值，优先核验核心持仓护城河与现金底线。"
-    return "常态复利纪律：市场处于常规区间，保持低频操作，让月度 DCA 与时间复利自然工作。"
+    return "常态复利纪律：市场处于常规区间，保持零噪音巡航，让月度纯欠配定投自然工作。"
 
 
 def _render_progress_bar_html(
@@ -182,29 +189,27 @@ def _render_progress_bar_html(
 def _render_shield_html(shield_plan: ShieldDeploymentPlan | None) -> str:
     if shield_plan is None:
         return ""
-    m = shield_plan.macro_signals
-    baa = f"{m.baa10y_spread_pct}%" if m.baa10y_spread_pct is not None else "N/A"
-    vix = f"{m.vix}" if m.vix is not None else "N/A"
-    dd = f"{m.benchmark_drawdown_pct}%" if m.benchmark_drawdown_pct is not None else "N/A"
-    ecy = f"{m.ecy_pct}%" if m.ecy_pct is not None else "N/A"
-    curve = f"{m.t10y2y_spread_pct}%" if m.t10y2y_spread_pct is not None else "N/A"
+    b = shield_plan.benchmark
+    dd = f"{b.drawdown_52w_pct}%" if b.drawdown_52w_pct is not None else "N/A"
+    px = _fmt_usd(b.current_price) if b.current_price is not None else "N/A"
+    hi = _fmt_usd(b.high_52w) if b.high_52w is not None else "N/A"
 
     dd_color = "#0F172A"
-    if m.benchmark_drawdown_pct is not None:
-        if m.benchmark_drawdown_pct <= Decimal("-10.0"):
+    if b.drawdown_52w_pct is not None:
+        if b.drawdown_52w_pct <= Decimal("-15.0"):
             dd_color = "#B91C1C"
-        elif m.benchmark_drawdown_pct <= Decimal("-8.0"):
+        elif b.drawdown_52w_pct <= Decimal("-10.0"):
             dd_color = "#B45309"
 
     if shield_plan.is_actionable_deployment:
-        accent = "#B91C1C" if shield_plan.regime == ShieldRegime.DEPLOY_T2 else "#C2410C"
-        bg = "#FEF2F2" if shield_plan.regime == ShieldRegime.DEPLOY_T2 else "#FFF7ED"
-        badge_text = f"SHIELD DEPLOY ALERT ({shield_plan.regime.value})"
+        accent = "#B91C1C" if shield_plan.regime == ShieldRegime.DEPLOY_T3 else "#C2410C"
+        bg = "#FEF2F2" if shield_plan.regime == ShieldRegime.DEPLOY_T3 else "#FFF7ED"
+        badge_text = f"SHIELD DEPLOY ({shield_plan.regime.value})"
         deploy_rows = "".join(
             f'<li style="margin:3px 0;"><strong>{escape(ln.symbol)}</strong>: '
             f'<strong>{_fmt_usd(ln.allocated_usd)}</strong> '
-            f'<span style="color:#64748B;">(实际 {ln.actual_pct}% vs 目标 {ln.target_pct}%, '
-            f'{escape(ln.regime_note)})</span></li>'
+            f'<span style="color:#64748B;">'
+            f'(实际 {ln.actual_pct}% vs 目标 {ln.target_pct}%)</span></li>'
             for ln in shield_plan.deployment_lines
         )
         triggers_html = "".join(
@@ -214,7 +219,7 @@ def _render_shield_html(shield_plan: ShieldDeploymentPlan | None) -> str:
             f'<ul style="margin:8px 0 6px 18px;padding:0;font-size:12px;color:#334155;">'
             f'{triggers_html}</ul>'
             f'<p style="margin:8px 0 4px 0;font-size:13px;color:{accent};">'
-            f'<strong>建议 SGOV 危机部署 ({_fmt_usd(shield_plan.recommended_deploy_usd)} | '
+            f'<strong>建议 SGOV 阶梯部署 ({_fmt_usd(shield_plan.recommended_deploy_usd)} | '
             f'RECOMMEND_ONLY)：</strong></p>'
             f'<ul style="margin:4px 0 0 18px;padding:0;font-size:12px;color:#0F172A;">'
             f'{deploy_rows}</ul>'
@@ -229,7 +234,7 @@ def _render_shield_html(shield_plan: ShieldDeploymentPlan | None) -> str:
         f'<div style="background:{bg};border:1px solid #E2E8F0;border-left:4px solid {accent};'
         'border-radius:10px;padding:14px 16px;margin:12px 0;">'
         '<table width="100%" cellpadding="0" cellspacing="0" border="0"><tr>'
-        '<td style="font-size:14px;font-weight:700;color:#0F172A;">🌡️ 宏观三因子护盾速览</td>'
+        '<td style="font-size:14px;font-weight:700;color:#0F172A;">🛡️ SGOV 52W 回撤阶梯护盾</td>'
         f'<td align="right"><span style="background:{accent};color:#FFFFFF;font-size:11px;'
         f'font-weight:600;padding:3px 8px;border-radius:999px;">{escape(badge_text)}</span></td>'
         '</tr></table>'
@@ -237,16 +242,15 @@ def _render_shield_html(shield_plan: ShieldDeploymentPlan | None) -> str:
         f'{escape(shield_plan.headline)}</p>'
         '<table width="100%" cellpadding="6" cellspacing="0" border="0" '
         'style="background:#F8FAFC;border-radius:8px;text-align:center;"><tr>'
-        f'<td style="font-size:11px;color:#64748B;">BAA10Y<br>'
-        f'<strong style="font-size:13px;color:#0F172A;">{escape(baa)}</strong></td>'
-        f'<td style="font-size:11px;color:#64748B;">^VIX<br>'
-        f'<strong style="font-size:13px;color:#0F172A;">{escape(vix)}</strong></td>'
-        f'<td style="font-size:11px;color:#64748B;">{escape(m.benchmark_symbol)} 回撤<br>'
+        f'<td style="font-size:11px;color:#64748B;">{escape(b.benchmark_symbol)} 现价<br>'
+        f'<strong style="font-size:13px;color:#0F172A;">{escape(px)}</strong></td>'
+        f'<td style="font-size:11px;color:#64748B;">52W 高点<br>'
+        f'<strong style="font-size:13px;color:#0F172A;">{escape(hi)}</strong></td>'
+        f'<td style="font-size:11px;color:#64748B;">52W 回撤<br>'
         f'<strong style="font-size:13px;color:{dd_color};">{escape(dd)}</strong></td>'
-        f'<td style="font-size:11px;color:#64748B;">实际 ECY (DFII10)<br>'
-        f'<strong style="font-size:13px;color:#0F172A;">{escape(ecy)}</strong></td>'
-        f'<td style="font-size:11px;color:#64748B;">T10Y2Y<br>'
-        f'<strong style="font-size:13px;color:#0F172A;">{escape(curve)}</strong></td>'
+        f'<td style="font-size:11px;color:#64748B;">SGOV 占比 / 底线<br>'
+        f'<strong style="font-size:13px;color:#0F172A;">{shield_plan.shield_actual_pct}% / '
+        f'{shield_plan.operational_floor_pct}%</strong></td>'
         '</tr></table>'
         f'{extra_block}'
         '</div>'
@@ -287,11 +291,11 @@ def _render_core_holdings_html(
             )
             note = "持仓快照超30天未校准，暂停买卖建议"
         elif rec is not None:
-            bg, fg = _action_badge_style(rec.action)
+            bg, fg = _action_badge_style(rec)
             badge = (
                 f'<span style="background:{bg};color:{fg};font-size:11px;font-weight:600;'
                 f'padding:2px 7px;border-radius:999px;white-space:nowrap;">'
-                f'{escape(rec.action.value)}</span>'
+                f'{escape(rec.display_signal)}</span>'
             )
             note = _concise_rec_note(rec)
         else:
@@ -314,7 +318,6 @@ def _render_core_holdings_html(
             '</tr>'
         )
 
-    # Summarize remaining holdings + prohibited holdings in one clean line
     other_positions = [
         agg for agg in snapshot.aggregated_positions if agg.symbol.upper() not in shown_symbols
     ]
@@ -349,7 +352,7 @@ def _render_core_holdings_html(
         '<th align="left" style="padding:5px 4px;">代码</th>'
         '<th align="right" style="padding:5px 4px;">现价</th>'
         '<th align="right" style="padding:5px 4px;">权重</th>'
-        '<th align="center" style="padding:5px 4px;">PDI 建议</th>'
+        '<th align="center" style="padding:5px 4px;">信号 / 门禁</th>'
         '<th align="left" style="padding:5px 4px;">状态 / 备注</th>'
         '</tr></thead>'
         f'<tbody>{"".join(rows_html)}</tbody></table>'
@@ -373,7 +376,7 @@ def _render_dca_and_progress_html(
             f'<div style="font-size:12px;font-weight:700;color:#0F172A;">{escape(ln.symbol)}</div>'
             f'<div style="font-size:14px;font-weight:700;color:#2563EB;margin:2px 0;">'
             f'{_fmt_usd(ln.allocated_usd)}</div>'
-            f'<div style="font-size:10px;color:#64748B;">{ln.regime_multiplier}x · '
+            f'<div style="font-size:10px;color:#64748B;">缺口 {ln.deficit_pct}% · '
             f'实 {ln.actual_pct}% / 目 {ln.target_pct}%</div>'
             '</td>'
             for ln in dca_plan.lines
@@ -517,10 +520,10 @@ def _render_active_overrides_html(
     items_html: list[str] = []
     for ov in knowledge_context.active_overrides:
         rec = rec_by_sym.get(ov.symbol.upper())
-        obj_act = rec.action.value if rec is not None else "N/A"
+        obj_act = rec.display_signal if rec is not None else "N/A"
         items_html.append(
             f'<li style="margin:4px 0;"><strong>{escape(ov.symbol)}</strong> '
-            f'<code>{escape(ov.override_id)}</code> · 客观建议 <strong>{escape(obj_act)}</strong>'
+            f'<code>{escape(ov.override_id)}</code> · 客观信号 <strong>{escape(obj_act)}</strong>'
             f'（静默中，剩余 {ov.days_remaining} 天，至 {ov.expires_at.isoformat()}）：'
             f'{escape(ov.reason)}</li>'
         )
@@ -545,27 +548,19 @@ def _render_knowledge_notes_html(
     items: list[str] = []
     for sym in core_symbols:
         dossier = knowledge_context.dossier_summaries.get(sym.upper())
-        lessons = knowledge_context.matched_lessons.get(sym.upper(), [])
-        if dossier is None and not lessons:
+        if dossier is None or not dossier.one_line_thesis:
             continue
-        parts: list[str] = []
-        if dossier is not None and dossier.one_line_thesis:
-            parts.append(f"论点：{escape(dossier.one_line_thesis)}")
-        for lsn in lessons[:2]:
-            parts.append(f"教训[{escape(lsn.id)}]：{escape(lsn.title)}")
-        if parts:
-            items.append(
-                f'<li style="margin:3px 0;"><strong>{escape(sym)}</strong> — '
-                + "；".join(parts)
-                + "</li>"
-            )
+        items.append(
+            f'<li style="margin:3px 0;"><strong>{escape(sym)}</strong> — '
+            f'论点：{escape(dossier.one_line_thesis)}</li>'
+        )
     if not items:
         return ""
     return (
         '<div style="background:#FFFFFF;border:1px solid #E2E8F0;border-radius:10px;'
         'padding:12px 16px;margin:12px 0;">'
         '<div style="font-size:13px;font-weight:700;color:#0F172A;margin-bottom:6px;">'
-        '📚 投研档案与历史教训上下文</div>'
+        '📚 标的档案上下文（Dossiers）</div>'
         f'<ul style="margin:4px 0 0 18px;padding:0;font-size:12px;color:#475569;">'
         f'{"".join(items)}</ul>'
         '</div>'
@@ -577,7 +572,6 @@ def generate_daily_briefing(
     pdi_result: PDIRunResult,
     constitution: InvestmentConstitution,
     *,
-    diagnostics: DiagnosticsReport | None = None,
     dca_plan: DCARoutingPlan | None = None,
     rebalance_report: RebalanceReport | None = None,
     shield_plan: ShieldDeploymentPlan | None = None,
@@ -658,18 +652,28 @@ def generate_daily_briefing(
     )
     observation_mode = bool(stale_brokers)
 
-    core_strong_buys = [
+    circuit_breakers = [
+        rec
+        for rec in pdi_result.recommendations
+        if rec.satellite_gate == SatelliteGateStatus.CIRCUIT_BREAKER_HOLD
+    ]
+    core_green_buys = [
         rec
         for rec in pdi_result.recommendations
         if rec.symbol.upper() in core_set
-        and rec.action == PDIAction.STRONG_BUY
+        and rec.satellite_gate == SatelliteGateStatus.GREEN_BUY_ZONE
         and not rec.active_override_id
         and rec.symbol.upper() not in suppressed_syms
     ]
     shield_triggered = bool(effective_shield and effective_shield.is_actionable_deployment)
     urgent_attention = bool(
         (not observation_mode)
-        and (core_strong_buys or pdi_result.drawdown_review_triggered or woken_overrides)
+        and (
+            circuit_breakers
+            or core_green_buys
+            or pdi_result.drawdown_review_triggered
+            or woken_overrides
+        )
     )
     is_no_action = not shield_triggered and not urgent_attention
 
@@ -694,20 +698,20 @@ def generate_daily_briefing(
     voo_dd_str = ""
     if (
         effective_shield is not None
-        and effective_shield.macro_signals.benchmark_drawdown_pct is not None
+        and effective_shield.benchmark.drawdown_52w_pct is not None
     ):
-        bm = effective_shield.macro_signals.benchmark_symbol
-        voo_dd_str = f" · {bm}回撤 {effective_shield.macro_signals.benchmark_drawdown_pct:.1f}%"
+        bm = effective_shield.benchmark.benchmark_symbol
+        voo_dd_str = f" · {bm}回撤 {effective_shield.benchmark.drawdown_52w_pct:.1f}%"
 
-    # 3-Tier Smart Subject Line (plus 30d Observation Downgrade per PRD v1.5 PR-5)
+    # 3-Tier Smart Subject Line (plus 30d Observation Downgrade)
     if shield_triggered and effective_shield is not None:
-        tier_tag = "T2" if effective_shield.regime == ShieldRegime.DEPLOY_T2 else "T1"
+        tier_tag = effective_shield.regime.value.replace("DEPLOY_", "")
         subject = (
             f"🔥 [护盾部署 {tier_tag}] 投资晨报 · 建议部署 "
             f"{_fmt_usd(effective_shield.recommended_deploy_usd)} · NLV {nlv_k}"
         )
         banner_bg, banner_border, banner_fg = "#FEF2F2", "#DC2626", "#991B1B"
-        banner_title = f"🔥 护盾危机部署触发（{tier_tag}）— 建议人工复核执行"
+        banner_title = f"🔥 护盾阶梯部署触发（{tier_tag}）— 建议人工复核执行"
         banner_sub = effective_shield.headline
     elif observation_mode:
         stale_desc = "、".join(f"{b}({age}天)" for b, _, age in stale_brokers)
@@ -720,9 +724,12 @@ def generate_daily_briefing(
         )
     elif urgent_attention:
         reasons_short: list[str] = []
-        if core_strong_buys:
-            syms = "/".join(r.symbol for r in core_strong_buys)
-            reasons_short.append(f"{syms} Strong Buy")
+        if circuit_breakers:
+            cb_syms = "/".join(r.symbol for r in circuit_breakers)
+            reasons_short.append(f"{cb_syms} 熔断告警")
+        if core_green_buys:
+            syms = "/".join(r.symbol for r in core_green_buys)
+            reasons_short.append(f"{syms} 绿灯买区")
         if woken_overrides:
             w_syms = "/".join(w.symbol for w in woken_overrides)
             reasons_short.append(f"{w_syms} 例外唤醒")
@@ -869,7 +876,7 @@ def generate_daily_briefing(
         act = (
             "观察暂停"
             if observation_mode
-            else (rec.action.value if rec is not None else "待建仓")
+            else (rec.display_signal if rec is not None else "待建仓")
         )
         wt = f"{pos.weight_pct:.2f}%" if pos is not None else "0.00%"
         px = _fmt_usd(rec.current_price if rec is not None else pos.market_price if pos else None)
@@ -879,6 +886,12 @@ def generate_daily_briefing(
             else (_concise_rec_note(rec) if rec is not None else "目标 Core ETF")
         )
         text_lines.append(f"- {sym}: {act} | 现价 {px} | 权重 {wt} | {note}")
+
+    if pdi_result.p1_alerts:
+        text_lines.append("")
+        text_lines.append("P1 硬风控独立告警条：")
+        for alert in pdi_result.p1_alerts:
+            text_lines.append(f"- [{alert.alert_type}] {alert.message}")
 
     if knowledge_context is not None and knowledge_context.active_overrides:
         text_lines.append("")
@@ -902,8 +915,7 @@ def generate_daily_briefing(
         if (dca_plan is not None and rebalance_report is not None)
         else (f"\n\n{format_shield_markdown(effective_shield)}" if effective_shield else "")
     )
-    diag_block = f"\n\n{format_diagnostics_markdown(diagnostics)}" if diagnostics else ""
-    text_body = "\n".join(text_lines) + strategy_block + diag_block
+    text_body = "\n".join(text_lines) + strategy_block
 
     return BriefingDocument(
         as_of=snapshot.as_of,

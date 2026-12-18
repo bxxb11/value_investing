@@ -1,14 +1,23 @@
-"""Tests for deterministic P0-P4 conflict resolution matrix (PRD §4.2)."""
+"""Tests for PRD v1.6 P0-P2, 4-state satellite gate, SEC Form 12b-25, and independent P1 alerts."""
+
+from __future__ import annotations
 
 from datetime import UTC, date, datetime
 from decimal import Decimal
-from pathlib import Path
+
+import httpx
 
 from investment_agent.config.constitution import load_constitution
+from investment_agent.data_sources.sec_edgar import (
+    FundamentalSummary,
+    SecEdgarClient,
+    parse_recent_submissions_12b25,
+)
+from investment_agent.knowledge.models import DossierSummary
 from investment_agent.models.domain import (
     Account,
+    AccountType,
     AssetType,
-    Broker,
     CashBalance,
     MarketPrice,
     Position,
@@ -18,336 +27,266 @@ from investment_agent.pdi.models import (
     FundamentalsStatus,
     PDIAction,
     ResolutionPriority,
-    SentimentSignal,
-    ThesisRecord,
-    ValuationAnchor,
+    SatelliteGateStatus,
 )
 from investment_agent.portfolio.snapshot import build_portfolio_snapshot
 
 
-def _build_test_snapshot(
+def _make_snapshot(
     *,
-    msft_qty: Decimal = Decimal("50"),
-    msft_price: Decimal = Decimal("400"),
-    cash_amt: Decimal = Decimal("80000"),
-    stale_price: bool = False,
+    symbol: str = "NVDA",
+    asset_type: AssetType = AssetType.EQUITY,
+    price: Decimal = Decimal("100"),
+    qty: Decimal = Decimal("100"),
+    cash: Decimal = Decimal("90000"),
+    price_date: date = date(2026, 11, 27),
 ):
-    as_of = datetime(2026, 11, 27, 16, 0, tzinfo=UTC)
-    price_date = date(2026, 11, 20) if stale_price else date(2026, 11, 27)
-    acct = Account(account_id="robinhood_RH-1", broker=Broker.ROBINHOOD)
-    pos = [
-        Position(
-            account_id="robinhood_RH-1",
-            broker=Broker.ROBINHOOD,
-            symbol="MSFT",
-            asset_type=AssetType.EQUITY,
-            quantity=msft_qty,
-            average_cost=Decimal("350"),
-            market_price=msft_price,
-            market_value=msft_qty * msft_price,
-            as_of=as_of,
-            source="test",
-        )
-    ]
-    cash = [
-        CashBalance(
-            account_id="robinhood_RH-1",
-            broker=Broker.ROBINHOOD,
-            amount=cash_amt,
-            as_of=as_of,
-            source="test",
-        )
-    ]
-    prices = [MarketPrice(symbol="MSFT", price_date=price_date, close_price=msft_price)]
+    as_of_date = date(2026, 11, 27)
+    acct = Account(
+        account_id="robinhood_taxable",
+        broker="robinhood",
+        account_name="Robinhood Taxable",
+        account_type=AccountType.TAXABLE,
+    )
+    pos = Position(
+        account_id="robinhood_taxable",
+        broker="robinhood",
+        symbol=symbol,
+        asset_type=asset_type,
+        quantity=qty,
+        average_cost=price,
+        cost_basis=qty * price,
+        market_price=price,
+        market_value=qty * price,
+        as_of=datetime(2026, 11, 27, 16, 0, tzinfo=UTC),
+        source="test",
+    )
+    cash_bal = CashBalance(
+        account_id="robinhood_taxable",
+        broker="robinhood",
+        amount=cash,
+        as_of=datetime(2026, 11, 27, 16, 0, tzinfo=UTC),
+        source="test",
+    )
+    mp = MarketPrice(
+        symbol=symbol,
+        price_date=price_date,
+        close_price=price,
+        currency="USD",
+        source="test",
+    )
     return build_portfolio_snapshot(
         accounts=[acct],
-        positions=pos,
-        cash_balances=cash,
-        market_prices=prices,
-        as_of=as_of,
-        reference_date=date(2026, 11, 27),
+        positions=[pos],
+        cash_balances=[cash_bal],
+        market_prices=[mp],
+        reference_date=as_of_date,
+        as_of=datetime(2026, 11, 27, 16, 0, tzinfo=UTC),
     )
 
 
 def test_p0_blocks_recommendations_on_stale_price() -> None:
-    constitution = load_constitution(Path("config/investment_constitution.yaml"))
-    snap = _build_test_snapshot(stale_price=True)
-    result = evaluate_portfolio_decisions(snap, constitution)
-    assert result.blocked_by_dq is True
-    assert result.recommendations == []
-    assert any("PRICE_STALE" in r for r in result.dq_block_reasons)
+    constitution = load_constitution("config/investment_constitution.yaml")
+    snap = _make_snapshot(price_date=date(2026, 11, 10))
+    res = evaluate_portfolio_decisions(snap, constitution)
+    assert res.blocked_by_dq is True
+    assert res.recommendations == []
 
 
-def test_p1_single_stock_cap_vetoes_strong_buy() -> None:
-    constitution = load_constitution(Path("config/investment_constitution.yaml"))
-    # MSFT = 50 * 400 = $20k, cash = $80k -> weight = 20% > 15% cap (price <= bear $420)
-    snap = _build_test_snapshot(
-        msft_qty=Decimal("50"), msft_price=Decimal("400"), cash_amt=Decimal("80000")
-    )
-    result = evaluate_portfolio_decisions(
+def test_satellite_missing_or_stale_dossier_outputs_gray_data_missing() -> None:
+    constitution = load_constitution("config/investment_constitution.yaml")
+    snap = _make_snapshot(symbol="NVDA", price=Decimal("120"))
+
+    # Missing dossier -> GRAY_DATA_MISSING (ends default HEALTHY)
+    res_missing = evaluate_portfolio_decisions(snap, constitution, dossiers={})
+    rec = res_missing.recommendations[0]
+    assert rec.action is None
+    assert rec.satellite_gate == SatelliteGateStatus.GRAY_DATA_MISSING
+    assert rec.fundamentals_status == FundamentalsStatus.UNKNOWN
+    assert rec.assumptions_stale is True
+
+    # Stale dossier (>120d old) -> GRAY_DATA_MISSING
+    res_stale = evaluate_portfolio_decisions(
         snap,
         constitution,
-        theses={
-            "MSFT": ThesisRecord(
-                symbol="MSFT",
-                status=FundamentalsStatus.HEALTHY,
-                as_of=date(2026, 11, 27),
+        dossiers={
+            "NVDA": DossierSummary(
+                symbol="NVDA",
+                status="healthy",
+                buy_zone_price=Decimal("140"),
+                last_reviewed=date(2026, 1, 1),
             )
         },
-        valuations={
-            "MSFT": ValuationAnchor(
-                symbol="MSFT",
-                bear_value=Decimal("420"),
-                base_value=Decimal("480"),
-                bull_value=Decimal("540"),
-            )
-        },
-        sector_by_symbol={"MSFT": "Technology"},
     )
-    rec = result.recommendations[0]
-    assert rec.action == PDIAction.HOLD
-    assert rec.resolution_priority == ResolutionPriority.P1
-    assert "downgraded Strong Buy to Hold" in rec.conflict_resolution_note
+    assert res_stale.recommendations[0].satellite_gate == SatelliteGateStatus.GRAY_DATA_MISSING
 
 
-def test_p2_invalidated_thesis_forces_exit_despite_deep_discount() -> None:
-    constitution = load_constitution(Path("config/investment_constitution.yaml"))
-    # Weight = 10% (under 15% cap), price = $200 << bear $400, but thesis is INVALIDATED
-    snap = _build_test_snapshot(
-        msft_qty=Decimal("50"), msft_price=Decimal("200"), cash_amt=Decimal("90000")
+def test_satellite_4_state_yellow_vs_green_buy_zone() -> None:
+    constitution = load_constitution("config/investment_constitution.yaml")
+    dossier = DossierSummary(
+        symbol="MCD",
+        status="healthy",
+        profit_engine="Franchised restaurant royalties & rent (>= 80% operating income)",
+        primary_gate_metric="P/FCF",
+        percentile_confidence="HIGH",
+        buy_zone_price=Decimal("260"),
+        last_reviewed=date(2026, 11, 20),
+        valid_until=date(2027, 2, 20),
     )
-    result = evaluate_portfolio_decisions(
+
+    # Current price 280 >= buy_zone_price 260 -> YELLOW_ANTI_FOMO
+    snap_high = _make_snapshot(symbol="MCD", price=Decimal("280"), qty=Decimal("20"))
+    res_high = evaluate_portfolio_decisions(snap_high, constitution, dossiers={"MCD": dossier})
+    rec_high = res_high.recommendations[0]
+    assert rec_high.action is None
+    assert rec_high.satellite_gate == SatelliteGateStatus.YELLOW_ANTI_FOMO
+
+    # Current price 250 < buy_zone_price 260 + HIGH confidence -> GREEN_BUY_ZONE
+    snap_low = _make_snapshot(symbol="MCD", price=Decimal("250"), qty=Decimal("20"))
+    res_low = evaluate_portfolio_decisions(snap_low, constitution, dossiers={"MCD": dossier})
+    rec_low = res_low.recommendations[0]
+    assert rec_low.action is None
+    assert rec_low.satellite_gate == SatelliteGateStatus.GREEN_BUY_ZONE
+    assert rec_low.buy_zone_price == Decimal("260")
+
+    # percentile_confidence=LOW (< 12 quarters) -> forbids auto-green, suppresses to YELLOW
+    dossier_low = dossier.model_copy(update={"percentile_confidence": "LOW"})
+    res_low_conf = evaluate_portfolio_decisions(
+        snap_low, constitution, dossiers={"MCD": dossier_low}
+    )
+    assert res_low_conf.recommendations[0].satellite_gate == SatelliteGateStatus.YELLOW_ANTI_FOMO
+
+    # percentile_confidence=MISSING -> GRAY_DATA_MISSING
+    dossier_missing = dossier.model_copy(update={"percentile_confidence": "MISSING"})
+    res_miss_conf = evaluate_portfolio_decisions(
+        snap_low, constitution, dossiers={"MCD": dossier_missing}
+    )
+    assert res_miss_conf.recommendations[0].satellite_gate == SatelliteGateStatus.GRAY_DATA_MISSING
+
+    # Cognitive YELLOW_ANTI_FOMO (e.g. cyclical peak / sanity fail) blocks auto-green
+    dossier_cog_yellow = dossier.model_copy(update={"research_signal": "YELLOW_ANTI_FOMO"})
+    res_cog = evaluate_portfolio_decisions(
+        snap_low, constitution, dossiers={"MCD": dossier_cog_yellow}
+    )
+    assert res_cog.recommendations[0].satellite_gate == SatelliteGateStatus.YELLOW_ANTI_FOMO
+
+    # Expired valid_until -> GRAY_DATA_MISSING
+    dossier_expired = dossier.model_copy(update={"valid_until": date(2026, 11, 1)})
+    res_exp = evaluate_portfolio_decisions(
+        snap_low, constitution, dossiers={"MCD": dossier_expired}
+    )
+    assert res_exp.recommendations[0].satellite_gate == SatelliteGateStatus.GRAY_DATA_MISSING
+
+
+def test_circuit_breaker_beats_gray_and_enforces_symmetric_unfreeze() -> None:
+    from investment_agent.knowledge.models import UnfreezeCondition
+
+    constitution = load_constitution("config/investment_constitution.yaml")
+    # 50% weight -> breaches 15% single-stock P1 cap
+    snap = _make_snapshot(
+        symbol="SMCI", price=Decimal("50"), qty=Decimal("1000"), cash=Decimal("50000")
+    )
+
+    # Case 1: SEC Form 12b-25 even when dossier is completely MISSING -> CIRCUIT_BREAKER_HOLD wins
+    edgar_12b25 = FundamentalSummary(
+        symbol="SMCI",
+        filed_date=date(2026, 11, 1),
+        form_12b25_alerts=[
+            "SEC Form 12b-25 延迟财报披露（NT 10-K，申报日 2026-11-15，距今 12 天）"
+        ],
+        has_12b25_late_filing=True,
+    )
+    res_12b25 = evaluate_portfolio_decisions(
         snap,
         constitution,
-        theses={"MSFT": ThesisRecord(symbol="MSFT", status=FundamentalsStatus.INVALIDATED)},
-        valuations={
-            "MSFT": ValuationAnchor(
-                symbol="MSFT",
-                bear_value=Decimal("400"),
-                base_value=Decimal("480"),
-                bull_value=Decimal("540"),
-            )
-        },
-        sentiments={"MSFT": SentimentSignal.BULLISH},
+        dossiers={},
+        fundamentals_by_symbol={"SMCI": edgar_12b25},
     )
-    rec = result.recommendations[0]
-    assert rec.action == PDIAction.EXIT_REVIEW
+    rec = res_12b25.recommendations[0]
+    assert rec.action is None
+    assert rec.satellite_gate == SatelliteGateStatus.CIRCUIT_BREAKER_HOLD
     assert rec.resolution_priority == ResolutionPriority.P2
+    # P1 >15% is emitted as independent alert banner without overwriting CIRCUIT_BREAKER_HOLD
+    assert any(a.alert_type == "SINGLE_STOCK_CAP" for a in res_12b25.p1_alerts)
+    assert len(rec.p1_alerts) == 1
 
-
-def test_p2_stale_assumptions_forbid_strong_buy() -> None:
-    constitution = load_constitution(Path("config/investment_constitution.yaml"))
-    snap = _build_test_snapshot(
-        msft_qty=Decimal("20"), msft_price=Decimal("300"), cash_amt=Decimal("94000")
-    )
-    result = evaluate_portfolio_decisions(
-        snap,
-        constitution,
-        valuations={
-            "MSFT": ValuationAnchor(
-                symbol="MSFT",
-                bear_value=Decimal("350"),
-                base_value=Decimal("450"),
-                bull_value=Decimal("520"),
-                assumptions_stale=True,
+    # Case 2: Pending unfreeze_conditions keeps CIRCUIT_BREAKER_HOLD active even if flags cleared
+    dossier_pending_uf = DossierSummary(
+        symbol="SMCI",
+        status="watch",
+        percentile_confidence="HIGH",
+        buy_zone_price=Decimal("80"),
+        circuit_breaker_flags=[],
+        unfreeze_conditions=[
+            UnfreezeCondition(
+                condition="提交经审计的 10-K 并获无保留审计意见",
+                status="pending",
+                verification_source="SEC EDGAR",
             )
-        },
+        ],
+        last_reviewed=date(2026, 11, 20),
     )
-    rec = result.recommendations[0]
-    assert rec.action == PDIAction.ACCUMULATE
-    assert rec.resolution_priority == ResolutionPriority.P2
-
-
-def test_p4_sentiment_never_overrides_p3_valuation() -> None:
-    constitution = load_constitution(Path("config/investment_constitution.yaml"))
-    # Price $560 > Bull $540 -> P3 = Trim, even with bullish sentiment
-    snap = _build_test_snapshot(
-        msft_qty=Decimal("20"), msft_price=Decimal("560"), cash_amt=Decimal("88800")
+    res_uf = evaluate_portfolio_decisions(
+        snap, constitution, dossiers={"SMCI": dossier_pending_uf}
     )
-    result = evaluate_portfolio_decisions(
-        snap,
-        constitution,
-        valuations={
-            "MSFT": ValuationAnchor(
-                symbol="MSFT",
-                bear_value=Decimal("400"),
-                base_value=Decimal("480"),
-                bull_value=Decimal("540"),
-            )
-        },
-        sentiments={"MSFT": SentimentSignal.BULLISH},
+    assert res_uf.recommendations[0].satellite_gate == SatelliteGateStatus.CIRCUIT_BREAKER_HOLD
+    assert len(res_uf.recommendations[0].unfreeze_conditions) == 1
+
+    # Case 3: Once all unfreeze_conditions are cleared, gate unfreezes cleanly
+    dossier_cleared = dossier_pending_uf.model_copy(
+        update={
+            "status": "healthy",
+            "unfreeze_conditions": [
+                UnfreezeCondition(
+                    condition="提交经审计的 10-K 并获无保留审计意见",
+                    status="cleared",
+                    verification_source="SEC EDGAR",
+                )
+            ],
+        }
     )
-    rec = result.recommendations[0]
-    assert rec.action == PDIAction.TRIM
-    assert rec.resolution_priority == ResolutionPriority.P3
+    res_ok = evaluate_portfolio_decisions(snap, constitution, dossiers={"SMCI": dossier_cleared})
+    assert res_ok.recommendations[0].satellite_gate == SatelliteGateStatus.GREEN_BUY_ZONE
 
 
-def test_p1_single_stock_cap_never_downgrades_p2_exit_review() -> None:
-    """Regression test for Code Audit #1: P1 must inspect post-P2 action, not p3_action."""
-    constitution = load_constitution(Path("config/investment_constitution.yaml"))
-    # Weight = 50 * 400 / 100,000 = 20% > 15% cap; price $400 between Base & Bull (P3=HOLD)
-    snap = _build_test_snapshot(
-        msft_qty=Decimal("50"), msft_price=Decimal("400"), cash_amt=Decimal("80000")
-    )
-    result = evaluate_portfolio_decisions(
-        snap,
-        constitution,
-        theses={"MSFT": ThesisRecord(symbol="MSFT", status=FundamentalsStatus.INVALIDATED)},
-        valuations={
-            "MSFT": ValuationAnchor(
-                symbol="MSFT",
-                bear_value=Decimal("300"),
-                base_value=Decimal("380"),
-                bull_value=Decimal("450"),
-            )
-        },
-        sector_by_symbol={"MSFT": "Technology"},
-    )
-    rec = result.recommendations[0]
-    assert rec.action == PDIAction.EXIT_REVIEW
-    assert rec.resolution_priority == ResolutionPriority.P2
-    assert "thesis invalidated" in rec.conflict_resolution_note
+def test_core_etf_never_trims_and_prohibited_etf_flags_p1() -> None:
+    constitution = load_constitution("config/investment_constitution.yaml")
+    snap_voo = _make_snapshot(symbol="VOO", asset_type=AssetType.ETF, price=Decimal("600"))
+    res_voo = evaluate_portfolio_decisions(snap_voo, constitution)
+    assert res_voo.recommendations[0].action == PDIAction.HOLD
+    assert res_voo.recommendations[0].satellite_gate is None
+
+    snap_tqqq = _make_snapshot(symbol="TQQQ", asset_type=AssetType.ETF, price=Decimal("80"))
+    res_tqqq = evaluate_portfolio_decisions(snap_tqqq, constitution)
+    assert res_tqqq.recommendations[0].action == PDIAction.EXIT_REVIEW
+    assert any(a.alert_type == "PROHIBITED_ASSET" for a in res_tqqq.p1_alerts)
 
 
-def test_p1_veto_conflict_note_reflects_post_p2_capped_action() -> None:
-    constitution = load_constitution(Path("config/investment_constitution.yaml"))
-    # Weight = 20% > 15% cap, price $300 <= bear $350 (P3=Strong Buy),
-    # stale -> P2 caps to Accumulate, then P1 vetoes Accumulate -> Hold.
-    snap = _build_test_snapshot(
-        msft_qty=Decimal("50"), msft_price=Decimal("300"), cash_amt=Decimal("60000")
-    )
-    result = evaluate_portfolio_decisions(
-        snap,
-        constitution,
-        valuations={
-            "MSFT": ValuationAnchor(
-                symbol="MSFT",
-                bear_value=Decimal("350"),
-                base_value=Decimal("450"),
-                bull_value=Decimal("520"),
-                assumptions_stale=True,
-            )
-        },
-    )
-    rec = result.recommendations[0]
-    assert rec.action == PDIAction.HOLD
-    assert rec.resolution_priority == ResolutionPriority.P1
-    assert "downgraded Accumulate to Hold" in rec.conflict_resolution_note
-
-
-def test_p2_missing_or_stale_thesis_caps_equity_strong_buy() -> None:
-    """Code Audit #3: missing/stale ThesisRecord or outdated review blocks Strong Buy."""
-    from investment_agent.data_sources.sec_edgar import FundamentalSummary
-
-    constitution = load_constitution(Path("config/investment_constitution.yaml"))
-    # Weight = 6% (under 15% cap), price $300 <= Bear $350 (P3 = Strong Buy)
-    snap = _build_test_snapshot(
-        msft_qty=Decimal("20"), msft_price=Decimal("300"), cash_amt=Decimal("94000")
-    )
-    val = {
-        "MSFT": ValuationAnchor(
-            symbol="MSFT",
-            bear_value=Decimal("350"),
-            base_value=Decimal("450"),
-            bull_value=Decimal("520"),
-        )
+def test_parse_recent_submissions_12b25_and_client_fetch() -> None:
+    submissions = {
+        "filings": {
+            "recent": {
+                "form": ["10-Q", "NT 10-K", "8-K", "NT 10-Q"],
+                "filingDate": ["2026-11-01", "2026-10-15", "2026-09-01", "2024-01-01"],
+            }
+        }
     }
-
-    # 1. Missing ThesisRecord -> assumptions_stale=True, capped at Accumulate
-    res_missing = evaluate_portfolio_decisions(snap, constitution, valuations=val)
-    rec_missing = res_missing.recommendations[0]
-    assert rec_missing.assumptions_stale is True
-    assert rec_missing.action == PDIAction.ACCUMULATE
-    assert rec_missing.resolution_priority == ResolutionPriority.P2
-
-    # 2. ThesisRecord > 120 days old -> capped at Accumulate
-    res_old = evaluate_portfolio_decisions(
-        snap,
-        constitution,
-        theses={
-            "MSFT": ThesisRecord(
-                symbol="MSFT",
-                status=FundamentalsStatus.HEALTHY,
-                last_reviewed=date(2026, 7, 1),
-            )
-        },
-        valuations=val,
+    alerts = parse_recent_submissions_12b25(
+        submissions, reference_date=date(2026, 11, 27), lookback_days=365
     )
-    rec_old = res_old.recommendations[0]
-    assert rec_old.assumptions_stale is True
-    assert rec_old.action == PDIAction.ACCUMULATE
+    assert len(alerts) == 1
+    assert "NT 10-K" in alerts[0]
 
-    # 3. ThesisRecord < 120d old, but predates newer SEC 10-Q -> capped at Accumulate
-    res_filing = evaluate_portfolio_decisions(
-        snap,
-        constitution,
-        theses={
-            "MSFT": ThesisRecord(
-                symbol="MSFT",
-                status=FundamentalsStatus.HEALTHY,
-                last_reviewed=date(2026, 10, 15),
-            )
-        },
-        valuations=val,
-        fundamentals_by_symbol={
-            "MSFT": FundamentalSummary(
-                symbol="MSFT",
-                filing_form="10-Q",
-                filed_date=date(2026, 11, 5),
-                stale=False,
-            )
-        },
+    def _handler(request: httpx.Request) -> httpx.Response:
+        if "companyfacts" in str(request.url):
+            return httpx.Response(200, json={"facts": {"us-gaap": {}, "dei": {}}})
+        if "submissions" in str(request.url):
+            return httpx.Response(200, json=submissions)
+        return httpx.Response(404)
+
+    client = SecEdgarClient(client=httpx.Client(transport=httpx.MockTransport(_handler)))
+    summary = client.fetch_fundamental_summary(
+        "SMCI", cik="0001375365", reference_date=date(2026, 11, 27)
     )
-    rec_filing = res_filing.recommendations[0]
-    assert rec_filing.assumptions_stale is True
-    assert rec_filing.action == PDIAction.ACCUMULATE
-    assert any("predates latest SEC 10-Q" in r for r in rec_filing.core_risks)
-
-
-def test_p2_sec_edgar_red_flags_downgrade_to_watch_and_trigger_review() -> None:
-    """Code Audit #3: 2+ consecutive negative FCF quarters -> WATCH + 5-card checkup."""
-    from investment_agent.data_sources.sec_edgar import FundamentalSummary
-
-    constitution = load_constitution(Path("config/investment_constitution.yaml"))
-    snap = _build_test_snapshot(
-        msft_qty=Decimal("20"), msft_price=Decimal("300"), cash_amt=Decimal("94000")
-    )
-    res = evaluate_portfolio_decisions(
-        snap,
-        constitution,
-        theses={
-            "MSFT": ThesisRecord(
-                symbol="MSFT",
-                status=FundamentalsStatus.HEALTHY,
-                last_reviewed=date(2026, 11, 20),
-            )
-        },
-        valuations={
-            "MSFT": ValuationAnchor(
-                symbol="MSFT",
-                bear_value=Decimal("350"),
-                base_value=Decimal("450"),
-                bull_value=Decimal("520"),
-            )
-        },
-        fundamentals_by_symbol={
-            "MSFT": FundamentalSummary(
-                symbol="MSFT",
-                filing_form="10-Q",
-                filed_date=date(2026, 11, 10),
-                stale=False,
-                recent_quarterly_fcf=[Decimal("-120000000"), Decimal("-80000000")],
-                consecutive_negative_fcf_quarters=2,
-                hard_red_flags=[
-                    "Free cash flow negative for 2 consecutive quarters "
-                    "($-120,000,000, $-80,000,000)"
-                ],
-            )
-        },
-    )
-    rec = res.recommendations[0]
-    assert rec.fundamentals_status == FundamentalsStatus.WATCH
-    assert rec.action == PDIAction.ACCUMULATE
-    assert rec.resolution_priority == ResolutionPriority.P2
-    assert rec.requires_pre_trade_challenge is True
-    assert any("5 格体检卡" in r for r in rec.core_risks)
+    assert summary.has_12b25_late_filing is True
+    assert len(summary.form_12b25_alerts) == 1

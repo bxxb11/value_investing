@@ -104,29 +104,26 @@ class AllocationPreset(BaseModel):
 
 
 class ShieldDeploymentConfig(BaseModel):
-    """Scheme 5+3 Tri-Factor SGOV Shield deployment rules (ECY + BAA10Y + VIX/ATH DD)."""
+    """Minimalist 52-week drawdown SGOV shield deployment ladder (PRD v1.6)."""
 
     enabled: bool = True
-    mode: str = "static_5pct"
     benchmark_symbol: str = "VOO"
-    t1_baa10y_min_pct: Decimal = Field(default=Decimal("3.0"), gt=Decimal("0"))
-    t1_vix_min: Decimal = Field(default=Decimal("35"), gt=Decimal("0"))
-    t1_drawdown_max_pct: Decimal = Field(default=Decimal("-15"), lt=Decimal("0"))
-    t1_drawdown_ecy_min_pct: Decimal = Field(default=Decimal("2.0"))
+    t1_drawdown_pct: Decimal = Field(default=Decimal("-15"), lt=Decimal("0"))
     t1_deploy_fraction_pct: Decimal = Field(
-        default=Decimal("40"), gt=Decimal("0"), le=Decimal("100")
+        default=Decimal("33"), gt=Decimal("0"), le=Decimal("100")
     )
-    t2_baa10y_min_pct: Decimal = Field(default=Decimal("3.5"), gt=Decimal("0"))
-    t2_vix_min: Decimal = Field(default=Decimal("45"), gt=Decimal("0"))
-    t2_drawdown_max_pct: Decimal = Field(default=Decimal("-25"), lt=Decimal("0"))
+    t2_drawdown_pct: Decimal = Field(default=Decimal("-20"), lt=Decimal("0"))
     t2_deploy_fraction_pct: Decimal = Field(
-        default=Decimal("55"), gt=Decimal("0"), le=Decimal("100")
+        default=Decimal("66"), gt=Decimal("0"), le=Decimal("100")
+    )
+    t3_drawdown_pct: Decimal = Field(default=Decimal("-25"), lt=Decimal("0"))
+    t3_deploy_fraction_pct: Decimal = Field(
+        default=Decimal("100"), gt=Decimal("0"), le=Decimal("100")
     )
     min_operational_floor_pct: Decimal = Field(
         default=Decimal("0.5"), ge=Decimal("0"), lt=Decimal("5")
     )
     refill_drawdown_min_pct: Decimal = Field(default=Decimal("-5"), le=Decimal("0"))
-    refill_baa10y_max_pct: Decimal = Field(default=Decimal("2.6"), gt=Decimal("0"))
     deployment_routing: str = "core_etf_routing"
 
 
@@ -185,17 +182,9 @@ class AllocationStrategyConfig(BaseModel):
 
 
 class EngineCalibrationConfig(BaseModel):
-    """Externalized soft thresholds and multipliers for deterministic engines (PRD v1.5 PR-3)."""
+    """Minimalist calibration thresholds for deterministic engines (PRD v1.6)."""
 
-    dca_undervalued_multiplier: Decimal = Field(default=Decimal("1.25"), gt=Decimal("0"))
-    dca_neutral_multiplier: Decimal = Field(default=Decimal("1.00"), gt=Decimal("0"))
-    dca_overvalued_multiplier: Decimal = Field(default=Decimal("0.75"), gt=Decimal("0"))
-    valuation_undervalued_pe_pct: float = Field(default=20.0, ge=0.0, le=50.0)
-    valuation_overvalued_pe_pct: float = Field(default=80.0, ge=50.0, le=100.0)
-    valuation_overvalued_erp_floor_pct: float = Field(default=-0.5)
-    p3_strong_buy_pe_5y_pct: float = Field(default=10.0, ge=0.0, le=50.0)
-    outcome_horizons_days: list[int] = Field(default_factory=lambda: [30, 90, 180])
-    repeated_rejection_threshold: int = Field(default=2, ge=1)
+    max_dossier_age_days: int = Field(default=120, ge=1, le=365)
     max_override_ttl_days: int = Field(default=180, ge=1, le=365)
 
 

@@ -92,3 +92,32 @@ class YFinanceMarketDataProvider:
             if sector:
                 sectors[symbol] = str(sector)
         return sectors
+
+
+def fetch_benchmark_52w_drawdown(
+    symbol: str = "VOO",
+) -> tuple[Decimal | None, Decimal | None, Decimal | None]:
+    """Fetch (current_price, high_52w, drawdown_52w_pct) for a benchmark ETF via yfinance."""
+    import yfinance as yf
+
+    yf_symbol = symbol.strip().upper().replace(".", "-")
+    try:
+        hist = yf.Ticker(yf_symbol).history(period="1y")
+    except Exception:
+        return None, None, None
+    if hist is None or hist.empty or "Close" not in hist:
+        return None, None, None
+    closes = hist["Close"].dropna()
+    if closes.empty:
+        return None, None, None
+    valid = [float(v) for v in closes.tolist() if math.isfinite(float(v)) and float(v) > 0]
+    if not valid:
+        return None, None, None
+    current = valid[-1]
+    high_52w = max(valid)
+    drawdown_pct = ((current / high_52w) - 1.0) * 100.0
+    return (
+        Decimal(str(round(current, 4))),
+        Decimal(str(round(high_52w, 4))),
+        Decimal(str(round(drawdown_pct, 2))),
+    )

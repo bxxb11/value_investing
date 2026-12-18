@@ -34,10 +34,9 @@ jobs:
           SMTP_PORT: ${{ secrets.SMTP_PORT }}
           SMTP_USERNAME: ${{ secrets.SMTP_USERNAME }}
           SMTP_PASSWORD: ${{ secrets.SMTP_PASSWORD }}
-          FMP_API_KEY: ${{ secrets.FMP_API_KEY }}
         run: |
           if [ "${{ github.event.inputs.dry_run }}" != "true" ] && [ -n "$BRIEFING_EMAIL_TO" ]; then
-            uv run python -m investment_agent daily-briefing --source auto --no-record-ledger
+            uv run python -m investment_agent daily-briefing --source auto
           else
-            uv run python -m investment_agent daily-briefing --source auto --no-record-ledger --dry-run
+            uv run python -m investment_agent daily-briefing --source auto --dry-run
           fi

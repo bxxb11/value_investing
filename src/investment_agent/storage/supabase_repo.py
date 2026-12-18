@@ -168,7 +168,7 @@ class SupabasePortfolioRepository:
             {
                 "snapshot_id": snapshot_id,
                 "symbol": rec.symbol,
-                "action": rec.action.value,
+                "action": rec.display_signal,
                 "resolution_priority": rec.resolution_priority.value,
                 "conflict_note": rec.conflict_resolution_note,
                 "rationale": "; ".join(rec.evidence),

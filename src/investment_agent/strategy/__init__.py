@@ -1,4 +1,4 @@
-"""Step A flexible allocation, DCA routing, and 5/25 rebalancing engine (PRD v1.4)."""
+"""Step A pure-deficit DCA routing, 5/25 rebalancing, and 52W drawdown SGOV shield."""
 
 from investment_agent.strategy.engine import (
     check_rebalance_5_25,
@@ -8,6 +8,7 @@ from investment_agent.strategy.engine import (
     route_monthly_dca,
 )
 from investment_agent.strategy.models import (
+    BenchmarkDrawdownSnapshot,
     DCARoutingLine,
     DCARoutingPlan,
     RebalanceReport,
@@ -18,6 +19,7 @@ from investment_agent.strategy.models import (
 )
 
 __all__ = [
+    "BenchmarkDrawdownSnapshot",
     "DCARoutingLine",
     "DCARoutingPlan",
     "RebalanceReport",

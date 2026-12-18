@@ -106,24 +106,19 @@ allocation_strategy:
   min_dca_ticket_usd: 150
   rebalance_abs_band_pct: 5
   rebalance_rel_band_pct: 25
-  # Scheme 5+3 Fusion: Static 5% SGOV floor + Tri-Factor (ECY + BAA10Y + VIX/ATH DD) crisis deployment
-  # routed through the same underweight Core ETF sleeve logic (zero-sell, zero-satellite).
+  # PRD v1.6: Minimalist 52-week drawdown SGOV shield ladder (-15% / -20% / -25%)
+  # routed strictly through underweight Core ETF sleeve logic (zero-sell, zero-satellite).
   shield_deployment:
     enabled: true
-    mode: "static_5pct"
     benchmark_symbol: "VOO"
-    t1_baa10y_min_pct: 3.0
-    t1_vix_min: 35
-    t1_drawdown_max_pct: -15
-    t1_drawdown_ecy_min_pct: 2.0
-    t1_deploy_fraction_pct: 40
-    t2_baa10y_min_pct: 3.5
-    t2_vix_min: 45
-    t2_drawdown_max_pct: -25
-    t2_deploy_fraction_pct: 55
+    t1_drawdown_pct: -15
+    t1_deploy_fraction_pct: 33
+    t2_drawdown_pct: -20
+    t2_deploy_fraction_pct: 66
+    t3_drawdown_pct: -25
+    t3_deploy_fraction_pct: 100
     min_operational_floor_pct: 0.5
     refill_drawdown_min_pct: -5
-    refill_baa10y_max_pct: 2.6
     deployment_routing: "core_etf_routing"
   prohibited_symbols:
     - TQQQ
@@ -229,15 +224,7 @@ allocation_strategy:
           dca_eligible: true
 
 engine_calibration:
-  dca_undervalued_multiplier: 1.25
-  dca_neutral_multiplier: 1.00
-  dca_overvalued_multiplier: 0.75
-  valuation_undervalued_pe_pct: 20.0
-  valuation_overvalued_pe_pct: 80.0
-  valuation_overvalued_erp_floor_pct: -0.5
-  p3_strong_buy_pe_5y_pct: 10.0
-  outcome_horizons_days: [30, 90, 180]
-  repeated_rejection_threshold: 2
+  max_dossier_age_days: 120
   max_override_ttl_days: 180
 
 revision_history:

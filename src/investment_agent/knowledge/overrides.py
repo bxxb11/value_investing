@@ -91,7 +91,11 @@ def evaluate_override_for_recommendation(
             note="OVERRIDE BLOCKED: P0 Data Quality Gate cannot be silenced.",
         )
 
-    if rec.fundamentals_status == FundamentalsStatus.INVALIDATED:
+    if (
+        rec.fundamentals_status == FundamentalsStatus.INVALIDATED
+        or rec.satellite_gate is not None
+        and rec.satellite_gate.value == "CIRCUIT_BREAKER_HOLD"
+    ):
         return OverrideEvaluation(
             override_id=override.id,
             symbol=override.symbol,
@@ -100,8 +104,10 @@ def evaluate_override_for_recommendation(
             expires_at=override.expires_at,
             effective_status=OverrideStatus.INVALIDATED,
             is_suppressed=False,
-            invalidation_reason="P2 INVALIDATED fundamentals cannot be suppressed by override.",
-            note="OVERRIDE INVALIDATED: P2 thesis INVALIDATED forces immediate wake-up.",
+            invalidation_reason=(
+                "P2 INVALIDATED / CIRCUIT_BREAKER_HOLD cannot be suppressed by override."
+            ),
+            note="OVERRIDE INVALIDATED: P2 circuit breaker forces immediate wake-up.",
         )
 
     triggers = override.invalidation_triggers
@@ -173,7 +179,7 @@ def evaluate_override_for_recommendation(
 
     days_rem = (override.expires_at - as_of_date).days
     expiring_soon = days_rem <= 7
-    action_match = rec.action.value in override.suppressed_actions
+    action_match = rec.display_signal in override.suppressed_actions
     rule_match = (
         not override.rule_code
         or not rec.rule_code

@@ -93,42 +93,37 @@ def test_pre_trade_challenge_and_three_state_journal(tmp_path: Path) -> None:
 def test_no_action_briefing_vs_decision_card_and_email_send() -> None:
     constitution = load_constitution(Path("config/investment_constitution.yaml"))
     snap = _healthy_snapshot(voo_price=Decimal("530"))
-    # Price 530 between Bear 460 and Base 540 -> Accumulate, no IPS breach -> No Action Required
-    pdi_no_action = evaluate_portfolio_decisions(
-        snap,
-        constitution,
-        valuations={
-            "VOO": ValuationAnchor(
-                symbol="VOO",
-                bear_value=Decimal("460"),
-                base_value=Decimal("540"),
-                bull_value=Decimal("600"),
-            )
-        },
-    )
+    # Core ETF (VOO) stays Hold / No Action Required under PRD v1.6 protection
+    pdi_no_action = evaluate_portfolio_decisions(snap, constitution)
     doc_ok = generate_daily_briefing(snap, pdi_no_action, constitution)
     assert doc_ok.is_no_action is True
     assert "No Action Required" in doc_ok.text_body
     assert "$1300/monthly" in doc_ok.text_body
 
-    # Price 450 <= Bear 460 -> Strong Buy Decision Card
-    snap_buy = _healthy_snapshot(voo_price=Decimal("450"))
+    # Satellite equity below dynamic-window 30th-pct buy_zone_price -> GREEN_BUY_ZONE escalates
+    from investment_agent.knowledge.models import DossierSummary
+    from investment_agent.models.domain import AssetType
+
+    snap_sat = _healthy_snapshot(voo_price=Decimal("530"))
+    snap_sat.aggregated_positions[0].symbol = "MCD"
+    snap_sat.aggregated_positions[0].asset_type = AssetType.EQUITY
+    snap_sat.aggregated_positions[0].market_price = Decimal("250")
     pdi_buy = evaluate_portfolio_decisions(
-        snap_buy,
+        snap_sat,
         constitution,
-        valuations={
-            "VOO": ValuationAnchor(
-                symbol="VOO",
-                bear_value=Decimal("460"),
-                base_value=Decimal("540"),
-                bull_value=Decimal("600"),
-                as_of=date(2026, 11, 27),
+        dossiers={
+            "MCD": DossierSummary(
+                symbol="MCD",
+                status="healthy",
+                percentile_confidence="HIGH",
+                buy_zone_price=Decimal("260"),
+                last_reviewed=date(2026, 11, 20),
             )
         },
     )
-    doc_card = generate_daily_briefing(snap_buy, pdi_buy, constitution)
+    doc_card = generate_daily_briefing(snap_sat, pdi_buy, constitution)
     assert doc_card.is_no_action is False
-    assert "Strong Buy" in doc_card.text_body
+    assert "GREEN_BUY_ZONE" in doc_card.text_body
 
     cfg = EmailConfig(
         to_address="investor@example.com",
