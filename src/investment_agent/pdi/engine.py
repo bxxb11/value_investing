@@ -91,6 +91,14 @@ def evaluate_portfolio_decisions(
         if constitution.allocation_strategy is not None
         else set()
     )
+    etf_sleeve_symbols: set[str] = set()
+    if constitution.allocation_strategy is not None:
+        from investment_agent.config.constitution import SleeveRole
+
+        for s_sym, s_cfg in constitution.allocation_strategy.resolved_sleeves().items():
+            if s_cfg.role in {SleeveRole.CORE_ETF, SleeveRole.SHIELD}:
+                etf_sleeve_symbols.add(s_sym.upper())
+                etf_sleeve_symbols.update(p.upper() for p in s_cfg.proxy_symbols)
     ref_date = snapshot.as_of.date()
 
     p1_alerts: list[P1Alert] = []
@@ -119,6 +127,11 @@ def evaluate_portfolio_decisions(
         stock_breached = sym in ips_check.breached_single_stocks
         sector_breached = bool(sector and sector in ips_check.breached_sectors)
         is_prohibited = sym in prohibited_set
+        effective_asset_type = (
+            AssetType.ETF
+            if (agg.asset_type == AssetType.ETF or sym in etf_sleeve_symbols or is_prohibited)
+            else agg.asset_type
+        )
 
         item_p1_alerts: list[str] = []
         if is_prohibited:
@@ -128,7 +141,7 @@ def evaluate_portfolio_decisions(
             )
             item_p1_alerts.append(msg)
             p1_alerts.append(P1Alert(symbol=sym, alert_type="PROHIBITED_ASSET", message=msg))
-        if stock_breached and agg.asset_type == AssetType.EQUITY:
+        if stock_breached and effective_asset_type == AssetType.EQUITY:
             msg = (
                 f"P1 单股超限告警 ({sym})：持仓权重 {agg.weight_pct}% 超过 IPS 15% 上限，"
                 "禁止继续加仓并评估分批减仓。"
@@ -142,7 +155,7 @@ def evaluate_portfolio_decisions(
             p1_alerts.append(P1Alert(symbol=sym, alert_type="SECTOR_CAP", message=msg))
 
         # --- Branch A: Core / Prohibited ETFs ---
-        if agg.asset_type != AssetType.EQUITY:
+        if effective_asset_type != AssetType.EQUITY:
             if is_prohibited:
                 etf_action = PDIAction.EXIT_REVIEW
                 etf_priority = ResolutionPriority.P1

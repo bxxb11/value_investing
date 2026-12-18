@@ -261,6 +261,12 @@ def test_core_etf_never_trims_and_prohibited_etf_flags_p1() -> None:
     assert res_tqqq.recommendations[0].action == PDIAction.EXIT_REVIEW
     assert any(a.alert_type == "PROHIBITED_ASSET" for a in res_tqqq.p1_alerts)
 
+    # Configured core ETFs (e.g. QQQM) must still route to ETF branch even if snapshot says EQUITY
+    snap_qqqm = _make_snapshot(symbol="QQQM", asset_type=AssetType.EQUITY, price=Decimal("500"))
+    res_qqqm = evaluate_portfolio_decisions(snap_qqqm, constitution)
+    assert res_qqqm.recommendations[0].action == PDIAction.HOLD
+    assert res_qqqm.recommendations[0].satellite_gate is None
+
 
 def test_parse_recent_submissions_12b25_and_client_fetch() -> None:
     submissions = {
