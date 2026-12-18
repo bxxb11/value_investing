@@ -1181,7 +1181,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     shield_p = subparsers.add_parser(
         "macro-shield",
-        help="Run minimalist 52W drawdown SGOV shield ladder (-15% / -20% / -25%).",
+        help="Run minimalist 52W drawdown SGOV shield ladder (-15%% / -20%% / -25%%).",
     )
     shield_p.add_argument(
         "--config", type=Path, default=Path("config/investment_constitution.yaml")
