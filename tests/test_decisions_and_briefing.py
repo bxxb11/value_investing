@@ -166,3 +166,14 @@ def test_daily_briefing_noise_filtering_delta_and_reminders() -> None:
     assert "持仓同步提示" in doc.html_body
     assert "核心大仓位简表" in doc.html_body
 
+    # Verify P1 independent alert banner renders prominently in HTML when triggered
+    from investment_agent.models.domain import AssetType
+
+    snap_breach = _healthy_snapshot(voo_price=Decimal("530"))
+    snap_breach.aggregated_positions[0].symbol = "NVDA"
+    snap_breach.aggregated_positions[0].asset_type = AssetType.EQUITY
+    pdi_breach = evaluate_portfolio_decisions(snap_breach, constitution)
+    doc_breach = generate_daily_briefing(snap_breach, pdi_breach, constitution)
+    assert "P1 硬风控独立告警条" in doc_breach.html_body
+    assert "SINGLE_STOCK_CAP" in doc_breach.html_body
+

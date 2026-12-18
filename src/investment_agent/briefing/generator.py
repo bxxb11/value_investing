@@ -795,6 +795,23 @@ def generate_daily_briefing(
         '</div>'
     )
 
+    p1_alerts_html = ""
+    if pdi_result.p1_alerts:
+        p1_items = "".join(
+            f'<li style="margin:3px 0;"><strong>[{escape(a.alert_type)}]</strong> '
+            f'{escape(a.message)}</li>'
+            for a in pdi_result.p1_alerts
+        )
+        p1_alerts_html = (
+            '<div style="background:#FEF2F2;border:1px solid #FECACA;border-left:4px solid #DC2626;'
+            'border-radius:10px;padding:12px 16px;margin:12px 0;">'
+            '<div style="font-size:13px;font-weight:700;color:#991B1B;margin-bottom:4px;">'
+            '🚨 P1 硬风控独立告警条（不覆盖熔断信号）</div>'
+            f'<ul style="margin:4px 0 0 18px;padding:0;font-size:12px;color:#7F1D1D;">'
+            f'{p1_items}</ul>'
+            '</div>'
+        )
+
     triggers_html = _render_review_triggers_html(knowledge_context)
     shield_html = _render_shield_html(effective_shield)
     core_html = _render_core_holdings_html(
@@ -820,6 +837,7 @@ def generate_daily_briefing(
         'color:#0F172A;">'
         '<div style="max-width:640px;margin:0 auto;">'
         f'{top_card_html}'
+        f'{p1_alerts_html}'
         f'{triggers_html}'
         f'{shield_html}'
         f'{core_html}'
