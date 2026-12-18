@@ -164,21 +164,42 @@ class SupabasePortfolioRepository:
     ) -> None:
         if not recommendations:
             return
-        rows = [
-            {
-                "snapshot_id": snapshot_id,
-                "symbol": rec.symbol,
-                "action": rec.display_signal,
-                "resolution_priority": rec.resolution_priority.value,
-                "conflict_note": rec.conflict_resolution_note,
-                "rationale": "; ".join(rec.evidence),
-                "risks": "; ".join(rec.core_risks),
-                "confidence": rec.confidence.value,
-                "re_eval_trigger": rec.re_eval_trigger,
-                "as_of": rec.as_of.isoformat(),
-            }
-            for rec in recommendations
-        ]
+        gate_to_db_action = {
+            "GREEN_BUY_ZONE": "Accumulate",
+            "YELLOW_ANTI_FOMO": "Hold",
+            "GRAY_DATA_MISSING": "Hold",
+            "CIRCUIT_BREAKER_HOLD": "Exit / Review",
+        }
+        rows = []
+        for rec in recommendations:
+            if rec.action is not None:
+                db_action = rec.action.value
+                note = rec.conflict_resolution_note
+            elif rec.satellite_gate is not None:
+                db_action = gate_to_db_action.get(rec.satellite_gate.value, "Hold")
+                prefix = f"[{rec.satellite_gate.value}]"
+                note = (
+                    f"{prefix} {rec.conflict_resolution_note}".strip()
+                    if prefix not in rec.conflict_resolution_note
+                    else rec.conflict_resolution_note
+                )
+            else:
+                db_action = "Hold"
+                note = rec.conflict_resolution_note
+            rows.append(
+                {
+                    "snapshot_id": snapshot_id,
+                    "symbol": rec.symbol,
+                    "action": db_action,
+                    "resolution_priority": rec.resolution_priority.value,
+                    "conflict_note": note,
+                    "rationale": "; ".join(rec.evidence),
+                    "risks": "; ".join(rec.core_risks),
+                    "confidence": rec.confidence.value,
+                    "re_eval_trigger": rec.re_eval_trigger,
+                    "as_of": rec.as_of.isoformat(),
+                }
+            )
         self._request("POST", "recommendations", json_body=rows, prefer="return=minimal")
 
     def save_decision_log(self, entry: DecisionLog) -> None:
