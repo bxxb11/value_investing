@@ -2,7 +2,7 @@
 
 Renders a mobile-friendly Chinese modern-card HTML email (plus clean plain-text
 fallback) with 3-tier smart subject lines, Top-5 + 4 Core ETF noise filtering,
-Macro Tri-Factor SGOV Shield summary, monthly DCA routing, structural progress
+52W Drawdown SGOV Shield ladder summary, monthly DCA routing, structural progress
 bars, and pending deferred decision reminders.
 """
 
