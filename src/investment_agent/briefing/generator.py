@@ -145,7 +145,11 @@ def _compute_staleness_warning(snapshot: PortfolioSnapshot) -> str | None:
             )
     if not stale_parts:
         return None
-    return "持仓同步提示：" + "；".join(stale_parts) + "，如近期有买卖可运行 sync-robinhood 更新。"
+    return (
+        "持仓同步提示："
+        + "；".join(stale_parts)
+        + "，如近期有买卖可运行 sync-robinhood / sync-snaptrade 更新。"
+    )
 
 
 def _build_discipline_note(
@@ -418,8 +422,15 @@ def _compute_account_summaries(snapshot: PortfolioSnapshot) -> list[dict[str, ob
             if acct is not None
             else (acct_positions[0].account_type if acct_positions else AccountType.UNKNOWN)
         )
+        broker_val = (
+            acct.broker.value
+            if acct is not None
+            else (acct_positions[0].broker.value if acct_positions else "other")
+        )
         if acct is not None and acct.account_name:
             name = acct.account_name
+            if broker_val == "fidelity" and "fidelity" not in name.lower():
+                name = f"Fidelity · {name}"
         elif acct_type == AccountType.ROTH_IRA:
             name = f"Roth IRA ({aid})"
         else:
@@ -428,6 +439,7 @@ def _compute_account_summaries(snapshot: PortfolioSnapshot) -> list[dict[str, ob
         summaries.append(
             {
                 "account_id": aid,
+                "broker": broker_val,
                 "account_name": name,
                 "account_type": acct_type,
                 "invested_value": invested,
@@ -447,20 +459,74 @@ def _render_accounts_breakdown_html(snapshot: PortfolioSnapshot) -> str:
     if not summaries:
         return ""
 
+    # Broker-level rollup strip when >= 2 brokers are present (e.g. Robinhood + Fidelity)
+    broker_totals: dict[str, dict[str, object]] = {}
+    for item in summaries:
+        b = str(item.get("broker") or "other")
+        entry = broker_totals.setdefault(
+            b,
+            {"nlv": Decimal("0"), "invested": Decimal("0"), "cash": Decimal("0"), "count": 0},
+        )
+        entry["nlv"] = Decimal(str(entry["nlv"])) + Decimal(str(item["nlv"]))
+        entry["invested"] = Decimal(str(entry["invested"])) + Decimal(str(item["invested_value"]))
+        entry["cash"] = Decimal(str(entry["cash"])) + Decimal(str(item["cash_value"]))
+        entry["count"] = int(entry["count"]) + 1  # type: ignore[arg-type]
+
+    broker_strip_html = ""
+    if len(broker_totals) >= 2:
+        total_nlv = snapshot.net_liquidation_value
+        broker_cells: list[str] = []
+        for b_key, b_data in sorted(
+            broker_totals.items(),
+            key=lambda kv: Decimal(str(kv[1]["nlv"])),
+            reverse=True,
+        ):
+            b_nlv = Decimal(str(b_data["nlv"]))
+            b_inv = Decimal(str(b_data["invested"]))
+            b_cash = Decimal(str(b_data["cash"]))
+            b_cnt = int(b_data["count"])  # type: ignore[arg-type]
+            b_pct = (
+                ((b_nlv / total_nlv) * Decimal("100")).quantize(Decimal("0.1"))
+                if total_nlv > Decimal("0")
+                else Decimal("0.0")
+            )
+            b_label = b_key.capitalize()
+            broker_cells.append(
+                '<td style="background:#F1F5F9;border:1px solid #E2E8F0;border-radius:8px;'
+                'padding:8px 10px;vertical-align:top;">'
+                f'<div style="font-size:11px;color:#475569;font-weight:700;">'
+                f'{escape(b_label)}（{b_cnt} 账户 · {b_pct}%）</div>'
+                f'<div style="font-size:15px;font-weight:800;color:#0F172A;margin-top:2px;">'
+                f'{escape(_fmt_usd(b_nlv))}</div>'
+                f'<div style="font-size:10px;color:#64748B;margin-top:2px;">'
+                f'持仓 {escape(_fmt_usd(b_inv))} · 现金 {escape(_fmt_usd(b_cash))}</div>'
+                '</td>'
+            )
+        broker_strip_html = (
+            '<table width="100%" cellpadding="0" cellspacing="6" border="0" '
+            'style="margin:8px -6px 4px -6px;"><tr>'
+            f'{"".join(broker_cells)}'
+            '</tr></table>'
+        )
+
+    top_n = 5 if len(summaries) >= 4 else 8
     blocks: list[str] = []
     for item in summaries:
         acct_type = item["account_type"]
         assert isinstance(acct_type, AccountType)
-        badge_label, badge_bg, badge_fg = _account_tax_badge(acct_type)
         acct_name = str(item["account_name"])
+        if "401(k)" in acct_name.lower() or "401k" in acct_name.lower():
+            badge_label, badge_bg, badge_fg = ("401(k)", "#FEF3C7", "#92400E")
+        else:
+            badge_label, badge_bg, badge_fg = _account_tax_badge(acct_type)
         acct_nlv = Decimal(str(item["nlv"]))
         invested = Decimal(str(item["invested_value"]))
         cash_val = Decimal(str(item["cash_value"]))
         pct_total = Decimal(str(item["pct_of_total"]))
         acct_positions: list[Position] = item["positions"]  # type: ignore[assignment]
 
-        top_positions = acct_positions[:8]
-        rest_positions = acct_positions[8:]
+        top_positions = acct_positions[:top_n]
+        rest_positions = acct_positions[top_n:]
         pos_rows: list[str] = []
         for pos in top_positions:
             acct_wt = (
@@ -549,7 +615,8 @@ def _render_accounts_breakdown_html(snapshot: PortfolioSnapshot) -> str:
         '<div style="font-size:14px;font-weight:700;color:#0F172A;margin-bottom:4px;">'
         '🏦 分账户概览与持仓明细</div>'
         '<div style="font-size:11px;color:#64748B;">'
-        '上方为跨账户总汇总；以下为各独立账户（含 Taxable / Roth IRA）实时市值与持仓。</div>'
+        '上方为跨券商总汇总；以下按券商小计及各独立账户（Taxable / Roth IRA / 401(k)）展示。</div>'
+        f'{broker_strip_html}'
         f'{"".join(blocks)}'
         '</div>'
     )

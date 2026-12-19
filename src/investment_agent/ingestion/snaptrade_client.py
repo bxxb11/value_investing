@@ -357,7 +357,15 @@ class SnapTradeReadOnlyClient:
 
             raw_pos: Any = []
             try:
-                raw_pos = self._get(f"/accounts/{acct_id}/positions") or []
+                raw_pos = self._get(f"/accounts/{acct_id}/positions/all") or []
+            except httpx.HTTPStatusError as exc:
+                if exc.response.status_code in {404, 405}:
+                    try:
+                        raw_pos = self._get(f"/accounts/{acct_id}/positions") or []
+                    except httpx.HTTPError:
+                        raw_pos = []
+                else:
+                    raw_pos = []
             except httpx.HTTPError:
                 raw_pos = []
             if isinstance(raw_pos, dict) and isinstance(raw_pos.get("results"), list):
@@ -420,40 +428,57 @@ def _resolve_snaptrade_account_type(
 
 def _extract_snaptrade_symbol(pos: dict[str, Any]) -> tuple[str | None, str]:
     """Extract canonical ticker symbol and raw security type from SnapTrade position JSON."""
-    sym_obj = pos.get("symbol")
     raw_type = ""
     raw_sym: Any = None
 
-    if isinstance(sym_obj, dict):
-        nested = sym_obj.get("symbol")
-        if isinstance(nested, dict):
-            raw_sym = nested.get("raw_symbol") or nested.get("symbol")
-            type_obj = nested.get("type")
-            if isinstance(type_obj, dict):
-                raw_type = str(type_obj.get("description") or type_obj.get("code") or "")
-            elif isinstance(type_obj, str):
-                raw_type = type_obj
+    # SnapTrade /accounts/{id}/positions/all uses a flat `instrument` object
+    inst = pos.get("instrument")
+    if isinstance(inst, dict):
+        kind = str(inst.get("kind") or inst.get("type") or "")
+        raw_type = kind
+        if kind.lower() == "option" and isinstance(inst.get("underlying"), dict):
+            und = inst["underlying"]
+            raw_sym = und.get("raw_symbol") or und.get("symbol")
         else:
-            raw_sym = sym_obj.get("raw_symbol") or nested
-            type_obj = sym_obj.get("type")
-            if isinstance(type_obj, dict):
-                raw_type = str(type_obj.get("description") or type_obj.get("code") or "")
-            elif isinstance(type_obj, str):
-                raw_type = type_obj
-    elif isinstance(sym_obj, str):
-        raw_sym = sym_obj
+            raw_sym = (
+                inst.get("raw_symbol")
+                or inst.get("symbol")
+                or inst.get("description")
+            )
 
-    if not raw_sym and isinstance(pos.get("instrument"), dict):
-        inst = pos["instrument"]
-        raw_sym = inst.get("raw_symbol") or inst.get("symbol")
-        raw_type = raw_type or str(inst.get("kind") or inst.get("type") or "")
+    if not raw_sym:
+        sym_obj = pos.get("symbol")
+        if isinstance(sym_obj, dict):
+            nested = sym_obj.get("symbol")
+            if isinstance(nested, dict):
+                raw_sym = nested.get("raw_symbol") or nested.get("symbol")
+                type_obj = nested.get("type")
+                if isinstance(type_obj, dict):
+                    raw_type = str(type_obj.get("description") or type_obj.get("code") or "")
+                elif isinstance(type_obj, str):
+                    raw_type = type_obj
+            else:
+                raw_sym = sym_obj.get("raw_symbol") or nested
+                type_obj = sym_obj.get("type")
+                if isinstance(type_obj, dict):
+                    raw_type = str(type_obj.get("description") or type_obj.get("code") or "")
+                elif isinstance(type_obj, str):
+                    raw_type = type_obj
+        elif isinstance(sym_obj, str):
+            raw_sym = sym_obj
 
     return normalize_symbol(str(raw_sym) if raw_sym is not None else None), raw_type
 
 
-def _infer_asset_type(symbol: str, raw_type: str) -> AssetType:
+def _infer_asset_type(symbol: str, raw_type: str, *, cash_equivalent: bool = False) -> AssetType:
     lowered = raw_type.strip().lower()
-    if symbol in FIDELITY_CASH_SYMBOLS or symbol in {"CASH", "USD"} or "money market" in lowered:
+    if (
+        cash_equivalent
+        or symbol in FIDELITY_CASH_SYMBOLS
+        or symbol in {"CASH", "USD"}
+        or "money market" in lowered
+        or lowered == "cash"
+    ):
         return AssetType.CASH
     if "etf" in lowered or symbol in _BROAD_ETF_SYMBOLS:
         return AssetType.ETF
@@ -511,6 +536,7 @@ def normalize_snaptrade_bundle(
 
         # Positions for this account
         acct_cash_from_positions = Decimal("0")
+        acct_positions_count = 0
         for pos_raw in positions_by_acct.get(snap_id, []):
             if not isinstance(pos_raw, dict):
                 continue
@@ -525,13 +551,19 @@ def normalize_snaptrade_bundle(
                 pos_raw.get("average_purchase_price") or pos_raw.get("cost_basis")
             )
             open_pnl = _to_decimal(pos_raw.get("open_pnl") or pos_raw.get("unrealized_pnl"))
-            asset_type = _infer_asset_type(symbol, sec_type)
+            is_cash_eq = bool(pos_raw.get("cash_equivalent"))
+            asset_type = _infer_asset_type(symbol, sec_type, cash_equivalent=is_cash_eq)
 
-            mv = (
-                (qty * price).quantize(Decimal("0.0001"))
-                if qty is not None and price is not None
-                else Decimal("0")
-            )
+            explicit_mv = _to_decimal(pos_raw.get("market_value") or pos_raw.get("value"))
+            if qty is not None and price is not None:
+                mv = (qty * price).quantize(Decimal("0.0001"))
+            elif explicit_mv is not None:
+                mv = explicit_mv.quantize(Decimal("0.0001"))
+                if price is None and qty is not None and qty > Decimal("0"):
+                    price = (mv / qty).quantize(Decimal("0.0001"))
+            else:
+                mv = Decimal("0")
+
             if asset_type == AssetType.CASH:
                 cash_amt = mv if mv > Decimal("0") else (qty or Decimal("0"))
                 acct_cash_from_positions += cash_amt
@@ -569,8 +601,10 @@ def normalize_snaptrade_bundle(
                     source=source,
                 )
             )
+            acct_positions_count += 1
 
         # Cash balances from /balances (skip if already captured via money-market positions)
+        acct_cash_total = acct_cash_from_positions
         if acct_cash_from_positions == Decimal("0"):
             bal_rows = balances_by_acct.get(snap_id) or []
             added_cash = False
@@ -586,13 +620,15 @@ def normalize_snaptrade_bundle(
                     if isinstance(cur_obj, dict)
                     else str(cur_obj or total_currency).upper()
                 )
+                amt = cash_val.quantize(Decimal("0.0001"))
+                acct_cash_total += amt
                 cash_balances.append(
                     CashBalance(
                         account_id=acct_id,
                         broker=broker,
                         bucket=CashBucket.UNCLASSIFIED_CASH,
                         symbol="CASH",
-                        amount=cash_val.quantize(Decimal("0.0001")),
+                        amount=amt,
                         currency=cur,
                         as_of=snapshot_ts,
                         source=source,
@@ -600,7 +636,6 @@ def normalize_snaptrade_bundle(
                 )
                 added_cash = True
             if not added_cash:
-                # Derive residual cash from account total - invested if available
                 total_amt = (
                     _to_decimal(bal_total.get("total")) if isinstance(bal_total, dict) else None
                 )
@@ -610,6 +645,7 @@ def normalize_snaptrade_bundle(
                 )
                 if total_amt is not None and total_amt >= acct_invested:
                     residual = (total_amt - acct_invested).quantize(Decimal("0.0001"))
+                    acct_cash_total += residual
                     cash_balances.append(
                         CashBalance(
                             account_id=acct_id,
@@ -622,5 +658,35 @@ def normalize_snaptrade_bundle(
                             source=source,
                         )
                     )
+
+        # Fallback for employer 401(k) / retirement plans that report total account value
+        # in /accounts but do not expose itemized positions via /positions/all.
+        total_amt = (
+            _to_decimal(bal_total.get("total")) if isinstance(bal_total, dict) else None
+        )
+        if acct_positions_count == 0 and total_amt is not None and total_amt > acct_cash_total:
+            unitemized = (total_amt - acct_cash_total).quantize(Decimal("0.0001"))
+            placeholder_sym = (
+                "401K_PLAN"
+                if ("401k" in acct_name.lower() or "401(k)" in acct_name.lower())
+                else f"{broker.value.upper()}_FUND"
+            )
+            positions.append(
+                Position(
+                    account_id=acct_id,
+                    broker=broker,
+                    account_type=acct_type,
+                    symbol=placeholder_sym,
+                    asset_type=AssetType.MUTUAL_FUND,
+                    quantity=Decimal("1"),
+                    average_cost=None,
+                    market_price=unitemized,
+                    market_value=unitemized,
+                    unrealized_pnl=None,
+                    currency=total_currency,
+                    as_of=snapshot_ts,
+                    source=source,
+                )
+            )
 
     return accounts, positions, cash_balances

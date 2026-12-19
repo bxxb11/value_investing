@@ -198,16 +198,23 @@ def test_snaptrade_client_oauth_refresh_and_readonly_get(tmp_path: Path) -> None
             )
         if request.url.path == "/api/v1/accounts/acct-fid/balances":
             return httpx.Response(200, json=[{"currency": {"code": "USD"}, "cash": 1000.0}])
-        if request.url.path == "/api/v1/accounts/acct-fid/positions":
+        if request.url.path == "/api/v1/accounts/acct-fid/positions/all":
             return httpx.Response(
                 200,
-                json=[
-                    {
-                        "symbol": {"symbol": {"symbol": "VOO", "type": {"description": "ETF"}}},
-                        "units": 10.0,
-                        "price": 500.0,
-                    }
-                ],
+                json={
+                    "results": [
+                        {
+                            "instrument": {
+                                "kind": "etf",
+                                "raw_symbol": "VOO",
+                                "symbol": "VOO",
+                            },
+                            "units": "10.0",
+                            "price": "500.0",
+                            "cost_basis": "450.0",
+                        }
+                    ]
+                },
             )
         raise AssertionError(f"Unexpected path: {request.url.path}")
 
@@ -217,6 +224,7 @@ def test_snaptrade_client_oauth_refresh_and_readonly_get(tmp_path: Path) -> None
 
     assert len(bundle["accounts"]) == 1
     assert bundle["accounts"][0]["id"] == "acct-fid"
+    assert len(bundle["positions_by_account"]["acct-fid"]) == 1
     # Verify refreshed token persisted back to settings.json
     saved = json.loads(settings.read_text(encoding="utf-8"))
     assert saved["profiles"]["default"]["oauthAccessToken"] == "fresh-access-token"
@@ -224,6 +232,35 @@ def test_snaptrade_client_oauth_refresh_and_readonly_get(tmp_path: Path) -> None
     # Verify no non-GET calls were made to /api/v1/*
     api_calls = [(m, p) for m, p in seen_methods if p.startswith("/api/v1/")]
     assert all(m == "GET" for m, _ in api_calls)
+
+
+def test_normalize_snaptrade_401k_balance_fallback() -> None:
+    bundle = {
+        "accounts": [
+            {
+                "id": "acct-401k",
+                "number": "*****6666",
+                "name": "META PLATFORMS, INC. 401(K) PLAN",
+                "institution_name": "Fidelity",
+                "raw_type": "401K",
+                "balance": {"total": {"amount": 85000.0, "currency": "USD"}},
+            }
+        ],
+        "balances_by_account": {
+            "acct-401k": [{"currency": {"code": "USD"}, "cash": 0.0}],
+        },
+        "positions_by_account": {
+            "acct-401k": [],
+        },
+    }
+    accounts, positions, cash_balances = normalize_snaptrade_bundle(
+        bundle, as_of=datetime(2026, 12, 19, 16, 0, tzinfo=UTC)
+    )
+    assert len(accounts) == 1
+    assert len(positions) == 1
+    assert positions[0].symbol == "401K_PLAN"
+    assert positions[0].market_value == Decimal("85000.0000")
+    assert cash_balances[0].amount == Decimal("0.0000")
 
 
 def test_normalize_snaptrade_bundle_fidelity_individual_and_roth_ira() -> None:
