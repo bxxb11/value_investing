@@ -145,3 +145,69 @@ def build_portfolio_snapshot(
         reconciliation=reconciliation,
         dq_report=dq_report,
     )
+
+
+def is_401k_account(account: Account) -> bool:
+    """Return True if an account represents an employer 401(k) plan."""
+    combined = f"{account.account_name} {account.account_id}".lower()
+    return "401(k)" in combined or "401k" in combined
+
+
+def split_401k_from_snapshot(
+    snapshot: PortfolioSnapshot,
+) -> tuple[PortfolioSnapshot, Decimal]:
+    """Return (investable_snapshot_without_401k, k401_total_nlv).
+
+    401(k) employer plans are kept in portfolio overview/account rollups, but excluded
+    from ETF/equity strategy routing, rebalancing, and PDI decision calculations.
+    """
+    k401_ids = {acct.account_id for acct in snapshot.accounts if is_401k_account(acct)}
+    if not k401_ids:
+        return snapshot, Decimal("0")
+
+    k401_invested = sum(
+        (p.market_value for p in snapshot.positions if p.account_id in k401_ids),
+        Decimal("0"),
+    )
+    k401_cash = sum(
+        (c.amount for c in snapshot.cash_balances if c.account_id in k401_ids),
+        Decimal("0"),
+    )
+    k401_nlv = (k401_invested + k401_cash).quantize(Decimal("0.0001"))
+
+    kept_accounts = [a for a in snapshot.accounts if a.account_id not in k401_ids]
+    kept_positions = [p for p in snapshot.positions if p.account_id not in k401_ids]
+    kept_cash = [c for c in snapshot.cash_balances if c.account_id not in k401_ids]
+    ref_date = snapshot.as_of.date()
+    kept_prices = [
+        MarketPrice(
+            symbol=p.symbol,
+            price_date=ref_date,
+            close_price=p.market_price,
+            source=p.source or "snapshot",
+        )
+        for p in kept_positions
+        if p.market_price is not None
+    ]
+    filtered = build_portfolio_snapshot(
+        accounts=kept_accounts,
+        positions=kept_positions,
+        cash_balances=kept_cash,
+        transactions=[],
+        market_prices=kept_prices,
+        extra_dq_issues=[
+            i
+            for i in snapshot.dq_report.issues
+            if i.account_id not in k401_ids
+        ],
+        as_of=snapshot.as_of,
+        reference_date=ref_date,
+    )
+    filtered = filtered.model_copy(
+        update={
+            "broker_basis_dates": dict(snapshot.broker_basis_dates),
+            "net_external_contributions": snapshot.net_external_contributions,
+        }
+    )
+    return filtered, k401_nlv
+

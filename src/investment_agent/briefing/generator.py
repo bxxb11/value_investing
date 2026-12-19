@@ -29,6 +29,7 @@ from investment_agent.pdi.models import (
     PDIRunResult,
     SatelliteGateStatus,
 )
+from investment_agent.portfolio.snapshot import split_401k_from_snapshot
 from investment_agent.quality.gate import find_stale_broker_snapshots
 from investment_agent.strategy import (
     DCARoutingPlan,
@@ -266,6 +267,51 @@ def _render_shield_html(shield_plan: ShieldDeploymentPlan | None) -> str:
     )
 
 
+def _calc_pnl(
+    *,
+    market_value: Decimal,
+    quantity: Decimal | None,
+    average_cost: Decimal | None,
+    explicit_pnl: Decimal | None = None,
+) -> tuple[Decimal | None, Decimal | None]:
+    """Compute (unrealized_pnl_usd, unrealized_pnl_pct) from position cost basis."""
+    cost_basis: Decimal | None = None
+    if quantity is not None and average_cost is not None and quantity > 0 and average_cost > 0:
+        cost_basis = (quantity * average_cost).quantize(Decimal("0.01"))
+    pnl_usd: Decimal | None = None
+    if explicit_pnl is not None:
+        pnl_usd = explicit_pnl.quantize(Decimal("0.01"))
+    elif cost_basis is not None:
+        pnl_usd = (market_value - cost_basis).quantize(Decimal("0.01"))
+
+    if pnl_usd is None:
+        return None, None
+    pnl_pct: Decimal | None = None
+    if cost_basis is not None and cost_basis > 0:
+        pnl_pct = ((pnl_usd / cost_basis) * Decimal("100")).quantize(Decimal("0.1"))
+    return pnl_usd, pnl_pct
+
+
+def _fmt_pnl_cell_html(pnl_usd: Decimal | None, pnl_pct: Decimal | None) -> str:
+    if pnl_usd is None:
+        return '<span style="color:#94A3B8;font-size:11px;">—</span>'
+    color = "#15803D" if pnl_usd >= 0 else "#B91C1C"
+    sign = "+" if pnl_usd >= 0 else "-"
+    usd_str = f"{sign}${abs(pnl_usd):,.2f}"
+    if pnl_pct is not None:
+        pct_sign = "+" if pnl_pct >= 0 else ""
+        return (
+            f'<span style="color:{color};font-size:11px;font-weight:600;white-space:nowrap;">'
+            f'{escape(usd_str)}</span><br>'
+            f'<span style="color:{color};font-size:10px;white-space:nowrap;">'
+            f'{pct_sign}{pnl_pct:.1f}%</span>'
+        )
+    return (
+        f'<span style="color:{color};font-size:11px;font-weight:600;white-space:nowrap;">'
+        f'{escape(usd_str)}</span>'
+    )
+
+
 def _render_core_holdings_html(
     snapshot: PortfolioSnapshot,
     pdi_result: PDIRunResult,
@@ -292,6 +338,15 @@ def _render_core_holdings_html(
             else (_fmt_usd(pos.market_price) if pos is not None else "N/A")
         )
         weight_str = f"{pos.weight_pct:.2f}%" if pos is not None else "0.00%"
+        if pos is not None:
+            pnl_usd, pnl_pct = _calc_pnl(
+                market_value=pos.total_market_value,
+                quantity=pos.total_quantity,
+                average_cost=pos.weighted_average_cost,
+            )
+            pnl_html = _fmt_pnl_cell_html(pnl_usd, pnl_pct)
+        else:
+            pnl_html = '<span style="color:#94A3B8;font-size:11px;">—</span>'
         tag = ' <span style="color:#2563EB;font-size:10px;">CORE</span>' if sym in core_etfs else ""
         if observation_mode:
             badge = (
@@ -322,6 +377,7 @@ def _render_core_holdings_html(
             f'{escape(price_str)}</td>'
             f'<td style="padding:7px 4px;font-size:12px;color:#0F172A;text-align:right;'
             f'font-weight:600;">{escape(weight_str)}</td>'
+            f'<td style="padding:7px 4px;text-align:right;line-height:1.25;">{pnl_html}</td>'
             f'<td style="padding:7px 4px;text-align:center;">{badge}</td>'
             f'<td style="padding:7px 4px;font-size:11px;color:#475569;">{escape(note)}</td>'
             '</tr>'
@@ -355,12 +411,13 @@ def _render_core_holdings_html(
         '<div style="background:#FFFFFF;border:1px solid #E2E8F0;border-radius:10px;'
         'padding:14px 16px;margin:12px 0;">'
         '<div style="font-size:14px;font-weight:700;color:#0F172A;margin-bottom:8px;">'
-        '🎯 核心大仓位简表（跨账户汇总：Top 5 + 4 Core ETF）</div>'
+        '🎯 核心大仓位简表（可交易账户汇总：Top 5 + 4 Core ETF）</div>'
         '<table width="100%" cellpadding="0" cellspacing="0" border="0">'
         '<thead><tr style="border-bottom:1px solid #E2E8F0;color:#64748B;font-size:11px;">'
         '<th align="left" style="padding:5px 4px;">代码</th>'
         '<th align="right" style="padding:5px 4px;">现价</th>'
         '<th align="right" style="padding:5px 4px;">权重</th>'
+        '<th align="right" style="padding:5px 4px;">盈亏</th>'
         '<th align="center" style="padding:5px 4px;">信号 / 门禁</th>'
         '<th align="left" style="padding:5px 4px;">状态 / 备注</th>'
         '</tr></thead>'
@@ -515,8 +572,9 @@ def _render_accounts_breakdown_html(snapshot: PortfolioSnapshot) -> str:
         acct_type = item["account_type"]
         assert isinstance(acct_type, AccountType)
         acct_name = str(item["account_name"])
-        if "401(k)" in acct_name.lower() or "401k" in acct_name.lower():
-            badge_label, badge_bg, badge_fg = ("401(k)", "#FEF3C7", "#92400E")
+        is_401k = "401(k)" in acct_name.lower() or "401k" in acct_name.lower()
+        if is_401k:
+            badge_label, badge_bg, badge_fg = ("401(k) · 仅概览", "#FEF3C7", "#92400E")
         else:
             badge_label, badge_bg, badge_fg = _account_tax_badge(acct_type)
         acct_nlv = Decimal(str(item["nlv"]))
@@ -524,6 +582,30 @@ def _render_accounts_breakdown_html(snapshot: PortfolioSnapshot) -> str:
         cash_val = Decimal(str(item["cash_value"]))
         pct_total = Decimal(str(item["pct_of_total"]))
         acct_positions: list[Position] = item["positions"]  # type: ignore[assignment]
+
+        if is_401k:
+            holdings_html = (
+                '<div style="margin-top:5px;font-size:11px;color:#64748B;">'
+                '雇主 401(k) 计划仅保留于资产总览，不参与个股/ETF 仓位计算与交易决策。</div>'
+            )
+            blocks.append(
+                '<div style="background:#FFFBEB;border:1px solid #FDE68A;border-radius:8px;'
+                'padding:10px 12px;margin-top:8px;">'
+                '<table width="100%" cellpadding="0" cellspacing="0" border="0"><tr>'
+                f'<td style="font-size:13px;font-weight:700;color:#0F172A;">'
+                f'{escape(acct_name)} '
+                f'<span style="background:{badge_bg};color:{badge_fg};font-size:10px;'
+                f'font-weight:600;padding:2px 6px;border-radius:999px;">'
+                f'{escape(badge_label)}</span></td>'
+                f'<td align="right" style="font-size:13px;font-weight:700;color:#0F172A;">'
+                f'{_fmt_usd(acct_nlv)} '
+                f'<span style="font-size:11px;font-weight:500;color:#64748B;">'
+                f'({pct_total:.1f}%)</span></td>'
+                '</tr></table>'
+                f'{holdings_html}'
+                '</div>'
+            )
+            continue
 
         top_positions = acct_positions[:top_n]
         rest_positions = acct_positions[top_n:]
@@ -541,6 +623,13 @@ def _render_accounts_breakdown_html(snapshot: PortfolioSnapshot) -> str:
             )
             if "." in qty_str and len(qty_str.split(".", 1)[1]) > 4:
                 qty_str = f"{pos.quantity:.4f}".rstrip("0").rstrip(".")  # type: ignore[str-format]
+            pnl_usd, pnl_pct = _calc_pnl(
+                market_value=pos.market_value,
+                quantity=pos.quantity,
+                average_cost=pos.average_cost,
+                explicit_pnl=pos.unrealized_pnl,
+            )
+            pnl_html = _fmt_pnl_cell_html(pnl_usd, pnl_pct)
             pos_rows.append(
                 '<tr style="border-bottom:1px solid #F1F5F9;">'
                 f'<td style="padding:5px 4px;font-size:12px;font-weight:700;color:#0F172A;">'
@@ -551,6 +640,7 @@ def _render_accounts_breakdown_html(snapshot: PortfolioSnapshot) -> str:
                 f'{escape(_fmt_usd(pos.market_price))}</td>'
                 f'<td style="padding:5px 4px;font-size:12px;color:#0F172A;text-align:right;'
                 f'font-weight:600;">{escape(_fmt_usd(pos.market_value))}</td>'
+                f'<td style="padding:5px 4px;text-align:right;line-height:1.2;">{pnl_html}</td>'
                 f'<td style="padding:5px 4px;font-size:11px;color:#64748B;text-align:right;">'
                 f'{acct_wt:.1f}%</td>'
                 '</tr>'
@@ -578,6 +668,7 @@ def _render_accounts_breakdown_html(snapshot: PortfolioSnapshot) -> str:
                 '<th align="right" style="padding:3px 4px;">数量</th>'
                 '<th align="right" style="padding:3px 4px;">现价</th>'
                 '<th align="right" style="padding:3px 4px;">市值</th>'
+                '<th align="right" style="padding:3px 4px;">盈亏</th>'
                 '<th align="right" style="padding:3px 4px;">账户占比</th>'
                 '</tr></thead>'
                 f'<tbody>{"".join(pos_rows)}</tbody></table>{rest_note}'
@@ -870,8 +961,13 @@ def generate_daily_briefing(
     previous_as_of: datetime | None = None,
     deferred_decisions: list[DecisionLog] | None = None,
     knowledge_context: KnowledgeContext | None = None,
+    decision_snapshot: PortfolioSnapshot | None = None,
 ) -> BriefingDocument:
     """Render a 30-second Chinese executive daily briefing with smart 3-tier escalation."""
+    auto_decision_snap, k401_nlv = split_401k_from_snapshot(snapshot)
+    effective_decision_snapshot = (
+        decision_snapshot if decision_snapshot is not None else auto_decision_snap
+    )
     date_label = snapshot.as_of.date().isoformat()
     active_brokers = ", ".join(constitution.confirmed_baseline.active_brokers)
     basis_str = ", ".join(
@@ -925,7 +1021,7 @@ def generate_daily_briefing(
         )
 
     # --- Compute core focus symbols, NLV delta, and smart escalation ---
-    core_symbols, core_etfs = _select_core_symbols(snapshot, constitution)
+    core_symbols, core_etfs = _select_core_symbols(effective_decision_snapshot, constitution)
     core_set = set(core_symbols)
     suppressed_syms = (
         {ov.symbol.upper() for ov in knowledge_context.active_overrides}
@@ -1051,6 +1147,15 @@ def generate_daily_briefing(
         else ""
     )
 
+    k401_scope_html = (
+        f'<div style="margin-top:8px;padding:6px 10px;background:#FFFBEB;'
+        f'border:1px solid #FDE68A;border-radius:6px;font-size:11px;color:#92400E;">'
+        f'📌 概览含 401(k) {_fmt_usd(k401_nlv)}；以下核心仓位、DCA 与风控决策仅计入可交易账户 '
+        f'<strong>{_fmt_usd(effective_decision_snapshot.net_liquidation_value)}</strong>。</div>'
+        if k401_nlv > Decimal("0")
+        else ""
+    )
+
     top_card_html = (
         '<div style="background:#FFFFFF;border:1px solid #E2E8F0;border-radius:10px;'
         'padding:16px;margin-bottom:12px;">'
@@ -1079,6 +1184,7 @@ def generate_daily_briefing(
         f'<div style="font-size:16px;font-weight:700;color:#0F172A;">'
         f'{_fmt_usd(snapshot.total_cash)}</div></td>'
         '</tr></table>'
+        f'{k401_scope_html}'
         f'<div style="margin-top:8px;font-size:11px;color:#64748B;">'
         f'P0 数据质量：<strong>{escape(snapshot.dq_report.status.value.upper())}</strong> | '
         f'活跃券商：{escape(active_brokers)} | 基准日：{escape(basis_str or "N/A")}</div>'
@@ -1107,7 +1213,7 @@ def generate_daily_briefing(
     triggers_html = _render_review_triggers_html(knowledge_context)
     shield_html = _render_shield_html(effective_shield)
     core_html = _render_core_holdings_html(
-        snapshot,
+        effective_decision_snapshot,
         pdi_result,
         rebalance_report,
         core_symbols,

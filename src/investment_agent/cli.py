@@ -83,6 +83,7 @@ from investment_agent.pdi.models import FundamentalsStatus, ThesisRecord, Valuat
 from investment_agent.portfolio.snapshot import (
     build_portfolio_snapshot,
     refresh_snapshot_with_market_prices,
+    split_401k_from_snapshot,
 )
 from investment_agent.storage.repository import SupabaseConfig
 from investment_agent.storage.supabase_repo import SupabasePortfolioRepository
@@ -814,33 +815,35 @@ def _cmd_daily_briefing(
         if active_repo is not None and fetched_prices:
             active_repo.save_market_prices(fetched_prices)
 
+    decision_snapshot, _ = split_401k_from_snapshot(snapshot)
+
     dca_plan = None
     rebalance_report = None
     if constitution.allocation_strategy is not None:
         bench_sym = constitution.allocation_strategy.shield_deployment.benchmark_symbol
         effective_bench = benchmark_snapshot or _build_benchmark_drawdown(
             bench_sym,
-            as_of=snapshot.as_of,
+            as_of=decision_snapshot.as_of,
             offline=not use_live_prices,
         )
         dca_plan = route_monthly_dca(
-            snapshot,
+            decision_snapshot,
             constitution,
             benchmark=effective_bench,
         )
-        rebalance_report = check_rebalance_5_25(snapshot, constitution)
+        rebalance_report = check_rebalance_5_25(decision_snapshot, constitution)
 
     active_edgar = (
         edgar_client
         if edgar_client is not None
         else (SecEdgarClient() if use_live_prices else None)
     )
-    fundamentals_by_symbol = _fetch_equity_fundamentals(snapshot, active_edgar)
+    fundamentals_by_symbol = _fetch_equity_fundamentals(decision_snapshot, active_edgar)
     overrides = store.load_overrides()
     dossiers = store.load_dossiers()
 
     pdi_result = evaluate_portfolio_decisions(
-        snapshot,
+        decision_snapshot,
         constitution,
         dossiers=dossiers,
         theses=theses,
@@ -908,6 +911,7 @@ def _cmd_daily_briefing(
         previous_as_of=previous_as_of,
         deferred_decisions=deferred_decisions,
         knowledge_context=knowledge_context,
+        decision_snapshot=decision_snapshot,
     )
 
     email_sent = send_briefing_email(briefing, EmailConfig.from_env(), dry_run=dry_run)

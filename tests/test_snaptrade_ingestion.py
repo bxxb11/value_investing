@@ -397,3 +397,108 @@ def test_sync_snaptrade_preserves_existing_robinhood_in_supabase(tmp_path: Path)
     assert out["net_liquidation_value"] == "103000.0000"
     assert fake_repo.saved_snapshot is not None
     assert len(fake_repo.saved_snapshot.accounts) == 3
+
+
+def test_401k_excluded_from_decisions_and_pnl_shown_in_briefing() -> None:
+    from investment_agent.briefing.generator import generate_daily_briefing
+    from investment_agent.config.constitution import load_constitution
+    from investment_agent.pdi.engine import evaluate_portfolio_decisions
+    from investment_agent.portfolio.snapshot import split_401k_from_snapshot
+
+    as_of = datetime(2026, 12, 19, 16, 0, tzinfo=UTC)
+    taxable_acct = Account(
+        account_id="robinhood_735768715",
+        broker=Broker.ROBINHOOD,
+        account_name="Robinhood Individual",
+        account_type=AccountType.TAXABLE,
+    )
+    k401_acct = Account(
+        account_id="fidelity_6666",
+        broker=Broker.FIDELITY,
+        account_name="META PLATFORMS, INC. 401(K) PLAN",
+        account_type=AccountType.TRADITIONAL_IRA,
+    )
+    voo_pos = Position(
+        account_id="robinhood_735768715",
+        broker=Broker.ROBINHOOD,
+        account_type=AccountType.TAXABLE,
+        symbol="VOO",
+        asset_type=AssetType.ETF,
+        quantity=Decimal("100"),
+        average_cost=Decimal("400"),
+        market_price=Decimal("500"),
+        market_value=Decimal("50000"),
+        unrealized_pnl=Decimal("10000"),
+        as_of=as_of,
+        source="robin_stocks:readonly",
+    )
+    k401_pos = Position(
+        account_id="fidelity_6666",
+        broker=Broker.FIDELITY,
+        account_type=AccountType.TRADITIONAL_IRA,
+        symbol="O5L8",
+        asset_type=AssetType.MUTUAL_FUND,
+        quantity=Decimal("500"),
+        average_cost=None,
+        market_price=Decimal("200"),
+        market_value=Decimal("100000"),
+        as_of=as_of,
+        source="snaptrade:readonly:fidelity",
+    )
+    full_snap = build_portfolio_snapshot(
+        accounts=[taxable_acct, k401_acct],
+        positions=[voo_pos, k401_pos],
+        cash_balances=[
+            CashBalance(
+                account_id="robinhood_735768715",
+                broker=Broker.ROBINHOOD,
+                bucket=CashBucket.UNCLASSIFIED_CASH,
+                symbol="CASH",
+                amount=Decimal("5000"),
+                as_of=as_of,
+                source="robin_stocks:readonly",
+            )
+        ],
+        transactions=[],
+        market_prices=[
+            MarketPrice(
+                symbol="VOO",
+                price_date=as_of.date(),
+                close_price=Decimal("500"),
+                source="test",
+            ),
+            MarketPrice(
+                symbol="O5L8",
+                price_date=as_of.date(),
+                close_price=Decimal("200"),
+                source="test",
+            ),
+        ],
+        as_of=as_of,
+        reference_date=as_of.date(),
+    )
+
+    decision_snap, k401_nlv = split_401k_from_snapshot(full_snap)
+    assert k401_nlv == Decimal("100000.0000")
+    assert decision_snap.net_liquidation_value == Decimal("55000.0000")
+    assert [p.symbol for p in decision_snap.positions] == ["VOO"]
+
+    constitution = load_constitution(Path("config/investment_constitution.yaml"))
+    pdi = evaluate_portfolio_decisions(decision_snap, constitution)
+    assert all(r.symbol != "O5L8" for r in pdi.recommendations)
+
+    briefing = generate_daily_briefing(
+        full_snap,
+        pdi,
+        constitution,
+        decision_snapshot=decision_snap,
+    )
+    html = briefing.html_body
+    # 401(k) appears in overview & scope note, but O5L8 is excluded from detailed tables
+    assert "401(k) · 仅概览" in html
+    assert "概览含 401(k) $100,000.00" in html
+    assert "O5L8" not in html
+    # VOO P&L ($10,000.00 and +25.0%) shown in tables
+    assert "+$10,000.00" in html
+    assert "+25.0%" in html
+
