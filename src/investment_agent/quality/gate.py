@@ -5,6 +5,7 @@ from __future__ import annotations
 from datetime import UTC, date, datetime, timedelta
 
 from investment_agent.models.domain import (
+    AccountType,
     CashBalance,
     DataQualityIssue,
     DataQualityReport,
@@ -201,14 +202,23 @@ def run_data_quality_gate(
                 )
             )
         if pos.average_cost is None:
+            is_tax_advantaged = pos.account_type in {
+                AccountType.ROTH_IRA,
+                AccountType.TRADITIONAL_IRA,
+                AccountType.ROLLOVER_IRA,
+            }
             issues.append(
                 DataQualityIssue(
                     code="MISSING_COST_BASIS",
-                    severity=DataQualitySeverity.CRITICAL,
+                    severity=(
+                        DataQualitySeverity.WARNING
+                        if is_tax_advantaged
+                        else DataQualitySeverity.CRITICAL
+                    ),
                     message=f"Position {pos.symbol} in {pos.account_id} is missing average_cost.",
                     account_id=pos.account_id,
                     symbol=pos.symbol,
-                    blocks_recommendations=True,
+                    blocks_recommendations=not is_tax_advantaged,
                 )
             )
         if pos.market_price is None:
