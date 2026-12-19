@@ -177,3 +177,107 @@ def test_daily_briefing_noise_filtering_delta_and_reminders() -> None:
     assert "P1 硬风控独立告警条" in doc_breach.html_body
     assert "SINGLE_STOCK_CAP" in doc_breach.html_body
 
+
+def test_daily_briefing_includes_per_account_breakdown_and_roth_ira() -> None:
+    from investment_agent.models.domain import (
+        AccountType,
+        AssetType,
+        Broker,
+        CashBucket,
+        MarketPrice,
+    )
+
+    constitution = load_constitution("config/investment_constitution.yaml")
+    ts = datetime(2026, 12, 19, 14, 0, tzinfo=UTC)
+    accounts = [
+        Account(
+            account_id="robinhood_IND-101",
+            broker=Broker.ROBINHOOD,
+            account_name="Robinhood Individual (IND-101)",
+            account_type=AccountType.TAXABLE,
+        ),
+        Account(
+            account_id="robinhood_ROTH-202",
+            broker=Broker.ROBINHOOD,
+            account_name="Robinhood Roth IRA (ROTH-202)",
+            account_type=AccountType.ROTH_IRA,
+        ),
+    ]
+    positions = [
+        Position(
+            account_id="robinhood_IND-101",
+            broker=Broker.ROBINHOOD,
+            account_type=AccountType.TAXABLE,
+            symbol="VOO",
+            asset_type=AssetType.ETF,
+            quantity=Decimal("100"),
+            average_cost=Decimal("480"),
+            market_price=Decimal("530"),
+            market_value=Decimal("53000"),
+            unrealized_pnl=Decimal("5000"),
+            as_of=ts,
+            source="test",
+        ),
+        Position(
+            account_id="robinhood_ROTH-202",
+            broker=Broker.ROBINHOOD,
+            account_type=AccountType.ROTH_IRA,
+            symbol="SCHD",
+            asset_type=AssetType.ETF,
+            quantity=Decimal("200"),
+            average_cost=Decimal("75"),
+            market_price=Decimal("80"),
+            market_value=Decimal("16000"),
+            unrealized_pnl=Decimal("1000"),
+            as_of=ts,
+            source="test",
+        ),
+    ]
+    cash = [
+        CashBalance(
+            account_id="robinhood_IND-101",
+            broker=Broker.ROBINHOOD,
+            bucket=CashBucket.UNCLASSIFIED_CASH,
+            symbol="CASH",
+            amount=Decimal("7000"),
+            as_of=ts,
+            source="test",
+        ),
+        CashBalance(
+            account_id="robinhood_ROTH-202",
+            broker=Broker.ROBINHOOD,
+            bucket=CashBucket.UNCLASSIFIED_CASH,
+            symbol="CASH",
+            amount=Decimal("4000"),
+            as_of=ts,
+            source="test",
+        ),
+    ]
+    prices = [
+        MarketPrice(symbol="VOO", price_date=ts.date(), close_price=Decimal("530")),
+        MarketPrice(symbol="SCHD", price_date=ts.date(), close_price=Decimal("80")),
+    ]
+    snap = build_portfolio_snapshot(
+        accounts=accounts,
+        positions=positions,
+        cash_balances=cash,
+        market_prices=prices,
+        as_of=ts,
+        reference_date=ts.date(),
+    )
+    pdi_res = evaluate_portfolio_decisions(snap, constitution)
+    doc = generate_daily_briefing(snap, pdi_res, constitution)
+
+    # Combined summary: $53k + $16k + $7k + $4k = $80,000.00
+    assert "$80,000.00" in doc.html_body
+    # Per-account breakdown: Taxable ($60,000.00, 75.0%) & Roth IRA ($20,000.00, 25.0%)
+    assert "分账户概览与持仓明细" in doc.html_body
+    assert "Robinhood Individual (IND-101)" in doc.html_body
+    assert "$60,000.00" in doc.html_body
+    assert "Robinhood Roth IRA (ROTH-202)" in doc.html_body
+    assert "Roth IRA" in doc.html_body
+    assert "$20,000.00" in doc.html_body
+    assert "SCHD" in doc.html_body
+    assert "Robinhood Roth IRA (ROTH-202) [Roth IRA]: 净值 $20,000.00 (25.0%)" in doc.text_body
+
+

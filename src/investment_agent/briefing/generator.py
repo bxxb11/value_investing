@@ -17,7 +17,12 @@ from pydantic import BaseModel
 
 from investment_agent.config.constitution import InvestmentConstitution
 from investment_agent.decisions.journal import DecisionLog, DecisionState
-from investment_agent.models.domain import PortfolioSnapshot
+from investment_agent.models.domain import (
+    AccountType,
+    CashBalance,
+    PortfolioSnapshot,
+    Position,
+)
 from investment_agent.pdi.models import (
     PDIAction,
     PDIRecommendation,
@@ -346,7 +351,7 @@ def _render_core_holdings_html(
         '<div style="background:#FFFFFF;border:1px solid #E2E8F0;border-radius:10px;'
         'padding:14px 16px;margin:12px 0;">'
         '<div style="font-size:14px;font-weight:700;color:#0F172A;margin-bottom:8px;">'
-        '🎯 核心大仓位简表（Top 5 持仓 + 4 Core ETF）</div>'
+        '🎯 核心大仓位简表（跨账户汇总：Top 5 + 4 Core ETF）</div>'
         '<table width="100%" cellpadding="0" cellspacing="0" border="0">'
         '<thead><tr style="border-bottom:1px solid #E2E8F0;color:#64748B;font-size:11px;">'
         '<th align="left" style="padding:5px 4px;">代码</th>'
@@ -359,6 +364,225 @@ def _render_core_holdings_html(
         f'{footer_html}'
         '</div>'
     )
+
+
+def _account_tax_badge(account_type: AccountType) -> tuple[str, str, str]:
+    """Return (label, bg_hex, fg_hex) for an account tax type."""
+    if account_type == AccountType.ROTH_IRA:
+        return "Roth IRA", "#DCFCE7", "#166534"
+    if account_type == AccountType.TRADITIONAL_IRA:
+        return "Traditional IRA", "#DBEAFE", "#1E40AF"
+    if account_type == AccountType.ROLLOVER_IRA:
+        return "Rollover IRA", "#DBEAFE", "#1E40AF"
+    if account_type == AccountType.TAXABLE:
+        return "应税账户", "#F1F5F9", "#334155"
+    return account_type.value, "#F1F5F9", "#475569"
+
+
+def _compute_account_summaries(snapshot: PortfolioSnapshot) -> list[dict[str, object]]:
+    """Aggregate per-account NLV, invested value, cash, weight, and sorted holdings."""
+    acct_meta = {acct.account_id: acct for acct in snapshot.accounts}
+    pos_by_acct: dict[str, list[Position]] = {}
+    for pos in snapshot.positions:
+        pos_by_acct.setdefault(pos.account_id, []).append(pos)
+
+    cash_by_acct: dict[str, list[CashBalance]] = {}
+    for cash in snapshot.cash_balances:
+        cash_by_acct.setdefault(cash.account_id, []).append(cash)
+
+    ordered_ids: list[str] = [acct.account_id for acct in snapshot.accounts]
+    for aid in [*pos_by_acct.keys(), *cash_by_acct.keys()]:
+        if aid not in ordered_ids:
+            ordered_ids.append(aid)
+
+    total_nlv = snapshot.net_liquidation_value
+    summaries: list[dict[str, object]] = []
+    for aid in ordered_ids:
+        acct = acct_meta.get(aid)
+        acct_positions = sorted(
+            pos_by_acct.get(aid, []),
+            key=lambda p: p.market_value,
+            reverse=True,
+        )
+        acct_cash_rows = cash_by_acct.get(aid, [])
+        invested = sum((p.market_value for p in acct_positions), Decimal("0"))
+        cash_val = sum((c.amount for c in acct_cash_rows), Decimal("0"))
+        acct_nlv = invested + cash_val
+        pct_of_total = (
+            ((acct_nlv / total_nlv) * Decimal("100")).quantize(Decimal("0.01"))
+            if total_nlv > Decimal("0")
+            else Decimal("0.00")
+        )
+        acct_type = (
+            acct.account_type
+            if acct is not None
+            else (acct_positions[0].account_type if acct_positions else AccountType.UNKNOWN)
+        )
+        if acct is not None and acct.account_name:
+            name = acct.account_name
+        elif acct_type == AccountType.ROTH_IRA:
+            name = f"Roth IRA ({aid})"
+        else:
+            name = aid
+
+        summaries.append(
+            {
+                "account_id": aid,
+                "account_name": name,
+                "account_type": acct_type,
+                "invested_value": invested,
+                "cash_value": cash_val,
+                "nlv": acct_nlv,
+                "pct_of_total": pct_of_total,
+                "positions": acct_positions,
+            }
+        )
+
+    summaries.sort(key=lambda item: Decimal(str(item["nlv"])), reverse=True)
+    return summaries
+
+
+def _render_accounts_breakdown_html(snapshot: PortfolioSnapshot) -> str:
+    summaries = _compute_account_summaries(snapshot)
+    if not summaries:
+        return ""
+
+    blocks: list[str] = []
+    for item in summaries:
+        acct_type = item["account_type"]
+        assert isinstance(acct_type, AccountType)
+        badge_label, badge_bg, badge_fg = _account_tax_badge(acct_type)
+        acct_name = str(item["account_name"])
+        acct_nlv = Decimal(str(item["nlv"]))
+        invested = Decimal(str(item["invested_value"]))
+        cash_val = Decimal(str(item["cash_value"]))
+        pct_total = Decimal(str(item["pct_of_total"]))
+        acct_positions: list[Position] = item["positions"]  # type: ignore[assignment]
+
+        top_positions = acct_positions[:8]
+        rest_positions = acct_positions[8:]
+        pos_rows: list[str] = []
+        for pos in top_positions:
+            acct_wt = (
+                ((pos.market_value / acct_nlv) * Decimal("100")).quantize(Decimal("0.01"))
+                if acct_nlv > Decimal("0")
+                else Decimal("0.00")
+            )
+            qty_str = (
+                f"{pos.quantity.normalize():f}"
+                if pos.quantity is not None
+                else "N/A"
+            )
+            if "." in qty_str and len(qty_str.split(".", 1)[1]) > 4:
+                qty_str = f"{pos.quantity:.4f}".rstrip("0").rstrip(".")  # type: ignore[str-format]
+            pos_rows.append(
+                '<tr style="border-bottom:1px solid #F1F5F9;">'
+                f'<td style="padding:5px 4px;font-size:12px;font-weight:700;color:#0F172A;">'
+                f'{escape(pos.symbol)}</td>'
+                f'<td style="padding:5px 4px;font-size:11px;color:#475569;text-align:right;">'
+                f'{escape(qty_str)}</td>'
+                f'<td style="padding:5px 4px;font-size:11px;color:#475569;text-align:right;">'
+                f'{escape(_fmt_usd(pos.market_price))}</td>'
+                f'<td style="padding:5px 4px;font-size:12px;color:#0F172A;text-align:right;'
+                f'font-weight:600;">{escape(_fmt_usd(pos.market_value))}</td>'
+                f'<td style="padding:5px 4px;font-size:11px;color:#64748B;text-align:right;">'
+                f'{acct_wt:.1f}%</td>'
+                '</tr>'
+            )
+
+        if pos_rows:
+            rest_note = ""
+            if rest_positions:
+                rest_mv = sum((p.market_value for p in rest_positions), Decimal("0"))
+                rest_pct = (
+                    ((rest_mv / acct_nlv) * Decimal("100")).quantize(Decimal("0.1"))
+                    if acct_nlv > Decimal("0")
+                    else Decimal("0.0")
+                )
+                rest_note = (
+                    f'<div style="margin-top:5px;font-size:11px;color:#64748B;">'
+                    f'其余 {len(rest_positions)} 只持仓合计 {_fmt_usd(rest_mv)}'
+                    f'（占该账户 {rest_pct}%）</div>'
+                )
+            holdings_html = (
+                '<table width="100%" cellpadding="0" cellspacing="0" border="0" '
+                'style="margin-top:6px;">'
+                '<thead><tr style="border-bottom:1px solid #E2E8F0;color:#64748B;font-size:10px;">'
+                '<th align="left" style="padding:3px 4px;">代码</th>'
+                '<th align="right" style="padding:3px 4px;">数量</th>'
+                '<th align="right" style="padding:3px 4px;">现价</th>'
+                '<th align="right" style="padding:3px 4px;">市值</th>'
+                '<th align="right" style="padding:3px 4px;">账户占比</th>'
+                '</tr></thead>'
+                f'<tbody>{"".join(pos_rows)}</tbody></table>{rest_note}'
+            )
+        else:
+            holdings_html = (
+                '<div style="margin-top:6px;font-size:12px;color:#64748B;">'
+                '暂无股票/ETF持仓（全部为现金）。</div>'
+            )
+
+        blocks.append(
+            '<div style="background:#F8FAFC;border:1px solid #E2E8F0;border-radius:8px;'
+            'padding:10px 12px;margin-top:8px;">'
+            '<table width="100%" cellpadding="0" cellspacing="0" border="0"><tr>'
+            f'<td style="font-size:13px;font-weight:700;color:#0F172A;">'
+            f'{escape(acct_name)} '
+            f'<span style="background:{badge_bg};color:{badge_fg};font-size:10px;'
+            f'font-weight:600;padding:2px 6px;border-radius:999px;">{escape(badge_label)}</span>'
+            '</td>'
+            f'<td align="right" style="font-size:13px;font-weight:700;color:#0F172A;">'
+            f'{_fmt_usd(acct_nlv)} '
+            f'<span style="font-size:11px;font-weight:500;color:#64748B;">'
+            f'({pct_total:.1f}%)</span></td>'
+            '</tr></table>'
+            f'<div style="font-size:11px;color:#475569;margin-top:3px;">'
+            f'持仓 {_fmt_usd(invested)} · 现金 {_fmt_usd(cash_val)} · '
+            f'共 {len(acct_positions)} 只标的</div>'
+            f'{holdings_html}'
+            '</div>'
+        )
+
+    return (
+        '<div style="background:#FFFFFF;border:1px solid #E2E8F0;border-radius:10px;'
+        'padding:14px 16px;margin:12px 0;">'
+        '<div style="font-size:14px;font-weight:700;color:#0F172A;margin-bottom:4px;">'
+        '🏦 分账户概览与持仓明细</div>'
+        '<div style="font-size:11px;color:#64748B;">'
+        '上方为跨账户总汇总；以下为各独立账户（含 Taxable / Roth IRA）实时市值与持仓。</div>'
+        f'{"".join(blocks)}'
+        '</div>'
+    )
+
+
+def _build_accounts_breakdown_text(snapshot: PortfolioSnapshot) -> list[str]:
+    summaries = _compute_account_summaries(snapshot)
+    if not summaries:
+        return []
+    lines = ["", "分账户概览与持仓明细："]
+    for item in summaries:
+        acct_type = item["account_type"]
+        assert isinstance(acct_type, AccountType)
+        badge_label, _, _ = _account_tax_badge(acct_type)
+        acct_name = str(item["account_name"])
+        acct_nlv = Decimal(str(item["nlv"]))
+        invested = Decimal(str(item["invested_value"]))
+        cash_val = Decimal(str(item["cash_value"]))
+        pct_total = Decimal(str(item["pct_of_total"]))
+        acct_positions: list[Position] = item["positions"]  # type: ignore[assignment]
+        lines.append(
+            f"* {acct_name} [{badge_label}]: 净值 {_fmt_usd(acct_nlv)} ({pct_total:.1f}%) | "
+            f"持仓 {_fmt_usd(invested)} | 现金 {_fmt_usd(cash_val)}"
+        )
+        if acct_positions:
+            top_str = ", ".join(
+                f"{p.symbol} {_fmt_usd(p.market_value)}" for p in acct_positions[:6]
+            )
+            extra = f" 等共 {len(acct_positions)} 只" if len(acct_positions) > 6 else ""
+            lines.append(f"  持仓: {top_str}{extra}")
+        else:
+            lines.append("  持仓: 无（全现金）")
+    return lines
 
 
 def _render_dca_and_progress_html(
@@ -812,6 +1036,7 @@ def generate_daily_briefing(
             '</div>'
         )
 
+    accounts_html = _render_accounts_breakdown_html(snapshot)
     triggers_html = _render_review_triggers_html(knowledge_context)
     shield_html = _render_shield_html(effective_shield)
     core_html = _render_core_holdings_html(
@@ -837,6 +1062,7 @@ def generate_daily_briefing(
         'color:#0F172A;">'
         '<div style="max-width:640px;margin:0 auto;">'
         f'{top_card_html}'
+        f'{accounts_html}'
         f'{p1_alerts_html}'
         f'{triggers_html}'
         f'{shield_html}'
@@ -874,6 +1100,8 @@ def generate_daily_briefing(
     )
     if staleness_warning:
         text_lines.append(f"提示：{staleness_warning}")
+
+    text_lines.extend(_build_accounts_breakdown_text(snapshot))
 
     if knowledge_context is not None and knowledge_context.review_triggers:
         text_lines.append("")

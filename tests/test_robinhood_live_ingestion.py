@@ -298,3 +298,104 @@ def test_cli_sync_robinhood_robin_stocks_backend(monkeypatch) -> None:
     assert out["source"] == "robin_stocks:readonly"
     assert out["net_liquidation_value"] == "59200.0000"
     assert out["dq_passed"] is True
+
+
+def test_fetch_robin_stocks_bundle_multi_account_includes_roth_ira(
+    monkeypatch, tmp_path
+) -> None:
+    import types
+
+    from investment_agent.ingestion.robin_stocks_client import fetch_robin_stocks_bundle
+
+    pickle_path = tmp_path / "robinhood.pickle"
+    pickle_path.write_bytes(b"cached")
+    monkeypatch.setattr(
+        "investment_agent.ingestion.robin_stocks_client._default_pickle_path",
+        lambda _name="robinhood": pickle_path,
+    )
+
+    fake_profiles = types.SimpleNamespace(
+        load_account_profile=lambda dataType="indexzero": [
+            {
+                "account_number": "IND-101",
+                "brokerage_account_type": "individual",
+                "portfolio_cash": "5000.00",
+                "url": "https://api.robinhood.com/accounts/IND-101/",
+            },
+            {
+                "account_number": "ROTH-202",
+                "brokerage_account_type": "ira_roth",
+                "portfolio_cash": "1500.00",
+                "url": "https://api.robinhood.com/accounts/ROTH-202/",
+            },
+        ],
+        load_portfolio_profile=lambda: {"equity": "30000.00"},
+    )
+
+    def fake_open_positions(account_number=None):
+        if account_number == "IND-101":
+            return [
+                {
+                    "instrument": "https://api.robinhood.com/instruments/voo/",
+                    "account_number": "IND-101",
+                    "quantity": "10",
+                    "average_buy_price": "500.00",
+                }
+            ]
+        if account_number == "ROTH-202":
+            return [
+                {
+                    "instrument": "https://api.robinhood.com/instruments/qqqm/",
+                    "account_number": "ROTH-202",
+                    "quantity": "20",
+                    "average_buy_price": "220.00",
+                }
+            ]
+        return []
+
+    fake_account = types.SimpleNamespace(
+        get_open_stock_positions=fake_open_positions,
+        build_holdings=lambda: {},
+        get_dividends=lambda: [],
+    )
+    fake_stocks = types.SimpleNamespace(
+        get_instrument_by_url=lambda url: (
+            {"symbol": "VOO", "type": "etf"}
+            if "voo" in url
+            else {"symbol": "QQQM", "type": "etf"}
+        ),
+        get_latest_price=lambda sym: ["600.00"] if sym == "VOO" else ["250.00"],
+    )
+    fake_orders = types.SimpleNamespace(get_all_stock_orders=lambda account_number=None: [])
+    fake_rh = types.SimpleNamespace(
+        login=lambda **kwargs: {},
+        profiles=fake_profiles,
+        account=fake_account,
+        stocks=fake_stocks,
+        orders=fake_orders,
+    )
+    fake_pkg = types.SimpleNamespace(robinhood=fake_rh)
+    monkeypatch.setitem(__import__("sys").modules, "robin_stocks", fake_pkg)
+    monkeypatch.setitem(__import__("sys").modules, "robin_stocks.robinhood", fake_rh)
+
+    bundle = fetch_robin_stocks_bundle()
+    accounts, positions, cash_balances, _ = normalize_robinhood_payload(
+        bundle,
+        source="robin_stocks:readonly",
+        account_types={"robinhood_taxable": AccountType.TAXABLE},
+    )
+
+    assert len(accounts) == 2
+    by_id = {a.account_id: a for a in accounts}
+    assert by_id["robinhood_IND-101"].account_type == AccountType.TAXABLE
+    assert by_id["robinhood_ROTH-202"].account_type == AccountType.ROTH_IRA
+    assert "Roth IRA" in by_id["robinhood_ROTH-202"].account_name
+
+    pos_by_acct = {p.account_id: p for p in positions}
+    assert pos_by_acct["robinhood_IND-101"].symbol == "VOO"
+    assert pos_by_acct["robinhood_ROTH-202"].symbol == "QQQM"
+
+    cash_by_acct = {c.account_id: c.amount for c in cash_balances}
+    assert cash_by_acct["robinhood_IND-101"] == Decimal("5000.0000")
+    assert cash_by_acct["robinhood_ROTH-202"] == Decimal("1500.0000")
+
