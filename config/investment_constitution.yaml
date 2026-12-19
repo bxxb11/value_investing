@@ -8,6 +8,7 @@ confirmed_baseline:
     - robinhood
   active_brokers:
     - robinhood
+    - fidelity
   portfolio_scale_usd: 300000
   active_portfolio_scale_usd: 110000
   risk_profile: moderate

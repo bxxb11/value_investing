@@ -55,6 +55,10 @@ from investment_agent.ingestion.robinhood_mcp_client import (
     RobinhoodMcpSyncClient,
     load_payload_file,
 )
+from investment_agent.ingestion.snaptrade_client import (
+    SnapTradeReadOnlyClient,
+    normalize_snaptrade_bundle,
+)
 from investment_agent.ingestion.transfers import detect_internal_transfers
 from investment_agent.knowledge import (
     InvalidationTriggers,
@@ -358,6 +362,50 @@ def _cmd_robinhood_readonly_mcp(
     return proxy.run_stdio(cmd)
 
 
+def _merge_with_other_brokers(
+    *,
+    repo: SupabasePortfolioRepository | None,
+    synced_brokers: set[str],
+    accounts: list[Account],
+    positions: list[Position],
+    cash_balances: list[CashBalance],
+) -> tuple[list[Account], list[Position], list[CashBalance], list[str]]:
+    """Preserve previously persisted accounts/positions/cash for non-synced brokers.
+
+    Prevents syncing Fidelity from dropping Robinhood (or vice versa) when writing
+    a unified snapshot to Supabase.
+    """
+    if repo is None or not hasattr(repo, "latest_snapshot"):
+        return accounts, positions, cash_balances, []
+    try:
+        persisted = repo.latest_snapshot(passed_only=False)
+    except Exception:
+        return accounts, positions, cash_balances, []
+    if persisted is None:
+        return accounts, positions, cash_balances, []
+
+    _, prev_snapshot = persisted
+    normalized_synced = {b.lower() for b in synced_brokers}
+    preserved_accounts = [
+        a for a in prev_snapshot.accounts if a.broker.value.lower() not in normalized_synced
+    ]
+    preserved_positions = [
+        p for p in prev_snapshot.positions if p.broker.value.lower() not in normalized_synced
+    ]
+    preserved_cash = [
+        c for c in prev_snapshot.cash_balances if c.broker.value.lower() not in normalized_synced
+    ]
+    preserved_brokers = sorted({a.broker.value for a in preserved_accounts})
+    if not preserved_accounts:
+        return accounts, positions, cash_balances, []
+
+    existing_ids = {a.account_id for a in accounts}
+    merged_accounts = accounts + [a for a in preserved_accounts if a.account_id not in existing_ids]
+    merged_positions = positions + preserved_positions
+    merged_cash = cash_balances + preserved_cash
+    return merged_accounts, merged_positions, merged_cash, preserved_brokers
+
+
 def _cmd_sync_robinhood(
     *,
     config_path: Path,
@@ -405,6 +453,25 @@ def _cmd_sync_robinhood(
     dedup = deduplicate_transactions(raw_txs)
     transfers = detect_internal_transfers(dedup.unique_transactions)
 
+    active_repo = repo
+    if active_repo is None and save_supabase is not False:
+        active_repo = _build_supabase_repo()
+    should_save = (save_supabase is True) or (save_supabase is None and active_repo is not None)
+    if save_supabase is True and active_repo is None:
+        raise ValueError(
+            "--save-supabase requested, but SUPABASE_URL / SUPABASE_SERVICE_ROLE_KEY are not set."
+        )
+
+    preserved_brokers: list[str] = []
+    if should_save and active_repo is not None:
+        accounts, positions, cash_balances, preserved_brokers = _merge_with_other_brokers(
+            repo=active_repo,
+            synced_brokers={"robinhood"},
+            accounts=accounts,
+            positions=positions,
+            cash_balances=cash_balances,
+        )
+
     market_prices: list[MarketPrice] = []
     if live_prices and positions:
         provider = market_provider or YFinanceMarketDataProvider()
@@ -433,15 +500,6 @@ def _cmd_sync_robinhood(
         reference_date=ref_date,
     )
 
-    active_repo = repo
-    if active_repo is None and save_supabase is not False:
-        active_repo = _build_supabase_repo()
-    should_save = (save_supabase is True) or (save_supabase is None and active_repo is not None)
-    if save_supabase is True and active_repo is None:
-        raise ValueError(
-            "--save-supabase requested, but SUPABASE_URL / SUPABASE_SERVICE_ROLE_KEY are not set."
-        )
-
     snapshot_id: int | None = None
     inserted_txs = 0
     if should_save and active_repo is not None:
@@ -457,11 +515,158 @@ def _cmd_sync_robinhood(
                 "source": sync_source,
                 "as_of": snapshot.as_of.isoformat(),
                 "accounts": [a.account_id for a in snapshot.accounts],
+                "preserved_brokers": preserved_brokers,
                 "net_liquidation_value": str(snapshot.net_liquidation_value),
                 "invested_value": str(snapshot.invested_value),
                 "total_cash": str(snapshot.total_cash),
                 "transactions_parsed": len(transfers.transactions),
                 "transactions_inserted": inserted_txs,
+                "reconciliation_passed": snapshot.reconciliation.passed,
+                "dq_status": snapshot.dq_report.status.value,
+                "dq_passed": snapshot.dq_report.passed,
+                "saved_to_supabase": bool(should_save and active_repo is not None),
+                "snapshot_id": snapshot_id,
+                "aggregated_positions": [
+                    {
+                        "symbol": item.symbol,
+                        "total_quantity": str(item.total_quantity),
+                        "total_market_value": str(item.total_market_value),
+                        "weight_pct": str(item.weight_pct),
+                    }
+                    for item in snapshot.aggregated_positions
+                ],
+            },
+            indent=2,
+        )
+    )
+    return 0 if snapshot.dq_report.passed else 1
+
+
+def _cmd_sync_snaptrade(
+    *,
+    config_path: Path,
+    broker_filter: str | None,
+    profile_name: str | None,
+    settings_file: Path | None,
+    payload_json: Path | None,
+    save_supabase: bool | None,
+    live_prices: bool,
+    as_of_date: date | None,
+    snaptrade_client: SnapTradeReadOnlyClient | None = None,
+    market_provider: MarketDataProvider | None = None,
+    repo: SupabasePortfolioRepository | None = None,
+) -> int:
+    constitution = load_constitution(config_path)
+    account_types = _extract_account_tax_types(constitution)
+    snapshot_ts = (
+        datetime(as_of_date.year, as_of_date.month, as_of_date.day, 16, 0, tzinfo=UTC)
+        if as_of_date
+        else datetime.now(UTC)
+    )
+    ref_date = as_of_date or snapshot_ts.date()
+
+    effective_filter = (
+        None if (not broker_filter or broker_filter.lower() == "all") else broker_filter
+    )
+
+    if payload_json is not None:
+        raw_bundle = load_payload_file(payload_json)
+        sync_source = f"snaptrade_payload:{payload_json.name}"
+    else:
+        client = snaptrade_client or SnapTradeReadOnlyClient(
+            profile_name=profile_name,
+            settings_path=settings_file,
+        )
+        raw_bundle = client.fetch_bundle(broker_filter=effective_filter)
+        sync_source = f"snaptrade:readonly:{effective_filter or 'all'}"
+
+    accounts, positions, cash_balances = normalize_snaptrade_bundle(
+        raw_bundle,
+        as_of=snapshot_ts,
+        source=sync_source,
+        account_types=account_types,
+    )
+    synced_brokers = {a.broker.value.lower() for a in accounts}
+    if not synced_brokers and effective_filter:
+        synced_brokers = {effective_filter.lower()}
+
+    active_repo = repo
+    if active_repo is None and save_supabase is not False:
+        active_repo = _build_supabase_repo()
+    should_save = (save_supabase is True) or (save_supabase is None and active_repo is not None)
+    if save_supabase is True and active_repo is None:
+        raise ValueError(
+            "--save-supabase requested, but SUPABASE_URL / SUPABASE_SERVICE_ROLE_KEY are not set."
+        )
+
+    preserved_brokers: list[str] = []
+    if should_save and active_repo is not None:
+        accounts, positions, cash_balances, preserved_brokers = _merge_with_other_brokers(
+            repo=active_repo,
+            synced_brokers=synced_brokers,
+            accounts=accounts,
+            positions=positions,
+            cash_balances=cash_balances,
+        )
+
+    market_prices: list[MarketPrice] = []
+    if live_prices and positions:
+        provider = market_provider or YFinanceMarketDataProvider()
+        symbols = sorted({pos.symbol for pos in positions})
+        market_prices = provider.fetch_latest_prices(symbols)
+        fetched_syms = {mp.symbol for mp in market_prices}
+        for pos in positions:
+            if pos.symbol not in fetched_syms and pos.market_price is not None:
+                market_prices.append(
+                    MarketPrice(
+                        symbol=pos.symbol,
+                        price_date=ref_date,
+                        close_price=pos.market_price,
+                        source=sync_source,
+                    )
+                )
+                fetched_syms.add(pos.symbol)
+    else:
+        market_prices = [
+            MarketPrice(
+                symbol=pos.symbol,
+                price_date=ref_date,
+                close_price=pos.market_price,
+                source=sync_source,
+            )
+            for pos in positions
+            if pos.market_price is not None
+        ]
+
+    snapshot = build_portfolio_snapshot(
+        accounts=accounts,
+        positions=positions,
+        cash_balances=cash_balances,
+        transactions=[],
+        market_prices=market_prices,
+        extra_dq_issues=[],
+        as_of=snapshot_ts,
+        reference_date=ref_date,
+    )
+
+    snapshot_id: int | None = None
+    if should_save and active_repo is not None:
+        active_repo.upsert_accounts(accounts)
+        snapshot_id = active_repo.save_snapshot(snapshot)
+        if market_prices:
+            active_repo.save_market_prices(market_prices)
+
+    print(
+        json.dumps(
+            {
+                "source": sync_source,
+                "as_of": snapshot.as_of.isoformat(),
+                "accounts": [a.account_id for a in snapshot.accounts],
+                "synced_brokers": sorted(synced_brokers),
+                "preserved_brokers": preserved_brokers,
+                "net_liquidation_value": str(snapshot.net_liquidation_value),
+                "invested_value": str(snapshot.invested_value),
+                "total_cash": str(snapshot.total_cash),
                 "reconciliation_passed": snapshot.reconciliation.passed,
                 "dq_status": snapshot.dq_report.status.value,
                 "dq_passed": snapshot.dq_report.passed,
@@ -1040,6 +1245,40 @@ def build_parser() -> argparse.ArgumentParser:
     sync_parser.add_argument("--live-prices", action="store_true")
     sync_parser.add_argument("--as-of", type=date.fromisoformat, default=None)
 
+    snap_parser = subparsers.add_parser(
+        "sync-snaptrade",
+        help="Pull read-only Fidelity/broker holdings via snaptrade-cli and merge to Supabase",
+    )
+    snap_parser.add_argument(
+        "--config",
+        type=Path,
+        default=Path("config/investment_constitution.yaml"),
+    )
+    snap_parser.add_argument(
+        "--broker",
+        default="fidelity",
+        help="Broker institution filter (default: fidelity; use 'all' for every connected broker).",
+    )
+    snap_parser.add_argument(
+        "--profile",
+        default=None,
+        help="Optional snaptrade-cli profile name (defaults to activeProfile in settings.json).",
+    )
+    snap_parser.add_argument(
+        "--settings-file",
+        type=Path,
+        default=None,
+        help="Optional path to snaptrade-cli settings.json (~/.config/snaptrade/settings.json).",
+    )
+    snap_parser.add_argument("--payload-json", type=Path, default=None)
+    snap_parser.add_argument(
+        "--save-supabase",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+    )
+    snap_parser.add_argument("--live-prices", action="store_true")
+    snap_parser.add_argument("--as-of", type=date.fromisoformat, default=None)
+
     demo_parser = subparsers.add_parser("demo", help="Run Phase 1 demo on sample CSVs")
     demo_parser.add_argument("--samples-dir", type=Path, default=Path("data/samples"))
 
@@ -1474,6 +1713,17 @@ def main(argv: list[str] | None = None) -> int:
             backend=args.backend,
             mode=args.mode,
             upstream_cmd=args.upstream_cmd,
+            save_supabase=args.save_supabase,
+            live_prices=args.live_prices,
+            as_of_date=args.as_of,
+        )
+    if args.command == "sync-snaptrade":
+        return _cmd_sync_snaptrade(
+            config_path=args.config,
+            broker_filter=args.broker,
+            profile_name=args.profile,
+            settings_file=args.settings_file,
+            payload_json=args.payload_json,
             save_supabase=args.save_supabase,
             live_prices=args.live_prices,
             as_of_date=args.as_of,

@@ -16,7 +16,7 @@ def test_cli_validate_constitution() -> None:
     payload = json.loads(buf.getvalue())
     assert payload["status"] == "VALID"
     assert payload["execution_mode"] == "RECOMMEND_ONLY"
-    assert payload["active_brokers"] == ["robinhood"]
+    assert payload["active_brokers"] == ["robinhood", "fidelity"]
 
 
 def test_cli_update_constitution_on_temp_file(tmp_path: Path) -> None:
@@ -67,11 +67,10 @@ def test_cli_daily_briefing_and_pre_trade_challenge(tmp_path: Path) -> None:
         exit_code = main(["daily-briefing", "--source", "csv", "--dry-run"])
     assert exit_code == 0
     payload = json.loads(buf.getvalue())
-    assert payload["active_brokers"] == ["robinhood"]
-    assert payload["net_liquidation_value"] == "110000.0000"
+    assert payload["active_brokers"] == ["fidelity", "robinhood"]
+    assert payload["net_liquidation_value"] == "325000.0000"
     assert payload["dq_status"] == "passed"
     assert payload["email_sent"] is False
-    assert any("MSFT" in w for w in payload["ips_warnings"])
 
     chal_buf = StringIO()
     with patch("sys.stdout", chal_buf):

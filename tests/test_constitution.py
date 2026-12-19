@@ -19,7 +19,7 @@ def test_load_repo_constitution_v1_confirmed_values() -> None:
     assert constitution.version == "1.2"
     assert constitution.execution_mode == "RECOMMEND_ONLY"
     assert constitution.confirmed_baseline.brokers == ["fidelity", "robinhood"]
-    assert constitution.confirmed_baseline.active_brokers == ["robinhood"]
+    assert constitution.confirmed_baseline.active_brokers == ["robinhood", "fidelity"]
     assert constitution.confirmed_baseline.active_portfolio_scale_usd == Decimal("110000")
     assert constitution.hard_prohibitions.no_auto_trading is True
     assert constitution.pending_parameter_names() == []

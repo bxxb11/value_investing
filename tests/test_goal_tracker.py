@@ -78,5 +78,5 @@ def test_cli_simulate_goal_json_and_markdown() -> None:
         rc_md = cli_main(["simulate-goal", "--source", "csv", "--format", "markdown"])
     assert rc_md == 0
     md = buf_md.getvalue()
-    assert "110,000" in md
+    assert "325,000" in md
     assert "fidelity" in md
