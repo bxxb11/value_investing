@@ -25,6 +25,7 @@ from investment_agent.data_sources.market_data import (
     MarketDataProvider,
     YFinanceMarketDataProvider,
     fetch_benchmark_ath_drawdown,
+    fetch_core_index_valuations,
     fetch_fred_hy_oas,
 )
 from investment_agent.data_sources.sec_edgar import FundamentalSummary, SecEdgarClient
@@ -915,6 +916,8 @@ def _cmd_daily_briefing(
         as_of_date=snapshot.as_of.date(),
     )
 
+    index_valuations = fetch_core_index_valuations(offline=not use_live_prices)
+
     briefing = generate_daily_briefing(
         snapshot,
         pdi_result,
@@ -926,6 +929,7 @@ def _cmd_daily_briefing(
         deferred_decisions=deferred_decisions,
         knowledge_context=knowledge_context,
         decision_snapshot=decision_snapshot,
+        index_valuations=index_valuations,
     )
 
     email_sent = send_briefing_email(briefing, EmailConfig.from_env(), dry_run=dry_run)

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import math
-from datetime import date
+from datetime import UTC, date, datetime
 from decimal import Decimal
 from typing import Protocol
 
@@ -170,4 +170,129 @@ def fetch_fred_hy_oas(
             latest_val = val.quantize(Decimal("0.01"))
             latest_dt = dt_str
     return latest_val, latest_dt
+
+
+_CORE_DANJUAN_INDICES: tuple[tuple[str, str, str], ...] = (
+    ("SP500", "VOO", "标普500"),
+    ("NDX", "QQQM", "纳指100"),
+)
+
+
+def fetch_danjuan_index_valuation(
+    index_code: str,
+    *,
+    etf_symbol: str,
+    fallback_name: str = "",
+    timeout_sec: float = 10.0,
+):
+    """Fetch display-only TTM P/E and historical percentile from Danjuan public JSON.
+
+    Degrades gracefully (returns ``pe_ttm=None`` with ``fetch_error``) on any network/parse failure.
+    """
+    import json
+    import urllib.request
+
+    from investment_agent.strategy.models import IndexValuationSnapshot
+
+    code = index_code.strip().upper()
+    url = f"https://danjuanfunds.com/djapi/index_eva/detail/{code}"
+    req = urllib.request.Request(
+        url,
+        headers={
+            "User-Agent": (
+                "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+                "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+            ),
+            "Accept": "application/json",
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout_sec) as resp:  # noqa: S310
+            payload = json.loads(resp.read().decode("utf-8", errors="replace"))
+    except Exception as exc:
+        return IndexValuationSnapshot(
+            index_code=code,
+            etf_symbol=etf_symbol.upper(),
+            name=fallback_name or code,
+            fetch_error=f"拉取失败: {type(exc).__name__}",
+        )
+
+    data = payload.get("data") if isinstance(payload, dict) else None
+    if not isinstance(data, dict):
+        return IndexValuationSnapshot(
+            index_code=code,
+            etf_symbol=etf_symbol.upper(),
+            name=fallback_name or code,
+            fetch_error="返回数据格式异常",
+        )
+
+    def _to_dec(raw: object, scale: int = 1, places: str = "0.01") -> Decimal | None:
+        if raw is None:
+            return None
+        try:
+            f = float(raw)  # type: ignore[arg-type]
+        except (TypeError, ValueError):
+            return None
+        if not math.isfinite(f) or f <= 0:
+            return None
+        return (Decimal(str(f)) * Decimal(scale)).quantize(Decimal(places))
+
+    as_of_date: str | None = None
+    raw_ts = data.get("ts")
+    if isinstance(raw_ts, (int, float)) and raw_ts > 0:
+        try:
+            as_of_date = datetime.fromtimestamp(raw_ts / 1000.0, tz=UTC).date().isoformat()
+        except Exception:
+            as_of_date = None
+    if not as_of_date and isinstance(data.get("date"), str) and data["date"].strip():
+        as_of_date = data["date"].strip()
+
+    return IndexValuationSnapshot(
+        index_code=code,
+        etf_symbol=etf_symbol.upper(),
+        name=str(data.get("name") or fallback_name or code),
+        pe_ttm=_to_dec(data.get("pe"), scale=1, places="0.01"),
+        pe_percentile_pct=_to_dec(data.get("pe_percentile"), scale=100, places="0.1"),
+        pb=_to_dec(data.get("pb"), scale=1, places="0.01"),
+        pb_percentile_pct=_to_dec(data.get("pb_percentile"), scale=100, places="0.1"),
+        as_of_date=as_of_date,
+        source="danjuan",
+    )
+
+
+def fetch_core_index_valuations(*, offline: bool = False) -> list:
+    """Fetch SP500 (VOO) and NDX (QQQM) valuation snapshots for display-only thermometer."""
+    from investment_agent.strategy.models import IndexValuationSnapshot
+
+    if offline:
+        return [
+            IndexValuationSnapshot(
+                index_code="SP500",
+                etf_symbol="VOO",
+                name="标普500",
+                pe_ttm=Decimal("22.14"),
+                pe_percentile_pct=Decimal("21.2"),
+                pb=Decimal("5.06"),
+                pb_percentile_pct=Decimal("82.5"),
+                as_of_date="2026-12-18",
+                source="offline_sample",
+            ),
+            IndexValuationSnapshot(
+                index_code="NDX",
+                etf_symbol="QQQM",
+                name="纳指100",
+                pe_ttm=Decimal("25.07"),
+                pe_percentile_pct=Decimal("12.8"),
+                pb=Decimal("7.93"),
+                pb_percentile_pct=Decimal("54.7"),
+                as_of_date="2026-12-18",
+                source="offline_sample",
+            ),
+        ]
+
+    return [
+        fetch_danjuan_index_valuation(code, etf_symbol=etf, fallback_name=name)
+        for code, etf, name in _CORE_DANJUAN_INDICES
+    ]
+
 

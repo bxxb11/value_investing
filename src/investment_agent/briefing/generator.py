@@ -33,6 +33,7 @@ from investment_agent.portfolio.snapshot import split_401k_from_snapshot
 from investment_agent.quality.gate import find_stale_broker_snapshots
 from investment_agent.strategy import (
     DCARoutingPlan,
+    IndexValuationSnapshot,
     RebalanceReport,
     ShieldDeploymentPlan,
     ShieldRegime,
@@ -317,6 +318,92 @@ def _render_shield_html(shield_plan: ShieldDeploymentPlan | None) -> str:
         '亮黄灯提醒人工复核信用风险，基础月度定投照常。'
         '</p>'
         f'{extra_block}'
+        '</div>'
+    )
+
+
+def _render_index_valuations_html(
+    valuations: list[IndexValuationSnapshot] | None,
+) -> str:
+    """Render compact standalone broad-index valuation thermometer card (display-only)."""
+    if not valuations:
+        return ""
+
+    cells: list[str] = []
+    dates: list[str] = []
+    for item in valuations:
+        if item.as_of_date:
+            dates.append(item.as_of_date)
+        zone = item.temperature_zone
+        if zone == "偏低":
+            pill_bg, pill_fg, bar_color = "#DCFCE7", "#166534", "#16A34A"
+        elif zone == "适中":
+            pill_bg, pill_fg, bar_color = "#FEF3C7", "#92400E", "#D97706"
+        elif zone == "偏高":
+            pill_bg, pill_fg, bar_color = "#FEE2E2", "#991B1B", "#DC2626"
+        else:
+            pill_bg, pill_fg, bar_color = "#E2E8F0", "#475569", "#94A3B8"
+
+        pe_str = f"{item.pe_ttm:.2f}" if item.pe_ttm is not None else "N/A"
+        if item.pe_percentile_pct is not None:
+            pct_str = f"{item.pe_percentile_pct:.1f}%"
+            bar_width = min(max(float(item.pe_percentile_pct), 0.0), 100.0)
+            bar_html = (
+                '<div style="background:#E2E8F0;border-radius:999px;height:6px;'
+                'width:100%;overflow:hidden;margin:6px 0 4px 0;">'
+                f'<div style="background:{bar_color};height:6px;width:{bar_width:.1f}%;'
+                'border-radius:999px;"></div></div>'
+            )
+        else:
+            pct_str = "N/A"
+            bar_html = ""
+
+        sub_parts: list[str] = []
+        if item.pb is not None:
+            pb_txt = f"PB {item.pb:.2f}"
+            if item.pb_percentile_pct is not None:
+                pb_txt += f" ({item.pb_percentile_pct:.1f}%分位)"
+            sub_parts.append(pb_txt)
+        if item.fetch_error:
+            sub_parts.append(item.fetch_error)
+        sub_line = " · ".join(sub_parts) if sub_parts else "蛋卷指数估值"
+
+        cells.append(
+            '<td width="50%" valign="top" style="background:#F8FAFC;border:1px solid #E2E8F0;'
+            'border-radius:8px;padding:10px 12px;">'
+            '<table width="100%" cellpadding="0" cellspacing="0" border="0"><tr>'
+            f'<td style="font-size:12px;font-weight:700;color:#0F172A;">'
+            f'{escape(item.name)} <span style="color:#2563EB;font-size:11px;">'
+            f'({escape(item.etf_symbol)})</span></td>'
+            f'<td align="right"><span style="background:{pill_bg};color:{pill_fg};'
+            'font-size:10px;font-weight:600;padding:2px 6px;border-radius:999px;">'
+            f'{escape(zone)}</span></td>'
+            '</tr></table>'
+            '<div style="margin-top:6px;font-size:12px;color:#334155;">'
+            f'TTM P/E <strong style="font-size:14px;color:#0F172A;">{escape(pe_str)}</strong>'
+            f' &nbsp;·&nbsp; 历史分位 <strong style="color:{pill_fg};">{escape(pct_str)}</strong>'
+            '</div>'
+            f'{bar_html}'
+            f'<div style="font-size:10px;color:#64748B;">{escape(sub_line)}</div>'
+            '</td>'
+        )
+
+    date_badge = f"更新 {escape(max(dates))}" if dates else "蛋卷公开估值"
+    return (
+        '<div style="background:#FFFFFF;border:1px solid #E2E8F0;border-left:4px solid #6366F1;'
+        'border-radius:10px;padding:14px 16px;margin:12px 0;">'
+        '<table width="100%" cellpadding="0" cellspacing="0" border="0"><tr>'
+        '<td style="font-size:14px;font-weight:700;color:#0F172A;">🌡️ 宽基指数估值温度计</td>'
+        f'<td align="right" style="font-size:11px;color:#64748B;">{date_badge}</td>'
+        '</tr></table>'
+        '<table width="100%" cellpadding="0" cellspacing="6" border="0" style="margin-top:6px;">'
+        f'<tr>{"".join(cells)}</tr></table>'
+        '<p style="margin:6px 0 0 0;font-size:11px;color:#64748B;line-height:1.5;'
+        'background:#F8FAFC;padding:6px 10px;border-radius:6px;">'
+        '💡 <strong>大白话说明：</strong>分位越低代表相对历史越便宜（&lt;30% 偏低 / '
+        '30%–70% 适中 / &gt;70% 偏高）。<strong>仅作市场冷热参考</strong>，'
+        '绝不因高估卖出核心 ETF，也不改变纯欠配定投与 SGOV 护盾纪律。'
+        '</p>'
         '</div>'
     )
 
@@ -1022,6 +1109,7 @@ def generate_daily_briefing(
     deferred_decisions: list[DecisionLog] | None = None,
     knowledge_context: KnowledgeContext | None = None,
     decision_snapshot: PortfolioSnapshot | None = None,
+    index_valuations: list[IndexValuationSnapshot] | None = None,
 ) -> BriefingDocument:
     """Render a 30-second Chinese executive daily briefing with smart 3-tier escalation."""
     auto_decision_snap, k401_nlv = split_401k_from_snapshot(snapshot)
@@ -1272,6 +1360,7 @@ def generate_daily_briefing(
     accounts_html = _render_accounts_breakdown_html(snapshot)
     triggers_html = _render_review_triggers_html(knowledge_context)
     shield_html = _render_shield_html(effective_shield)
+    index_val_html = _render_index_valuations_html(index_valuations)
     core_html = _render_core_holdings_html(
         effective_decision_snapshot,
         pdi_result,
@@ -1299,6 +1388,7 @@ def generate_daily_briefing(
         f'{p1_alerts_html}'
         f'{triggers_html}'
         f'{shield_html}'
+        f'{index_val_html}'
         f'{core_html}'
         f'{overrides_html}'
         f'{knowledge_notes_html}'
@@ -1333,6 +1423,17 @@ def generate_daily_briefing(
     )
     if staleness_warning:
         text_lines.append(f"提示：{staleness_warning}")
+
+    if index_valuations:
+        text_lines.append("")
+        text_lines.append("宽基指数估值温度计（仅作参考，不改变定投与护盾纪律）：")
+        for iv in index_valuations:
+            pe_t = f"{iv.pe_ttm:.2f}" if iv.pe_ttm is not None else "N/A"
+            pct_t = f"{iv.pe_percentile_pct:.1f}%" if iv.pe_percentile_pct is not None else "N/A"
+            text_lines.append(
+                f"- {iv.name} ({iv.etf_symbol}): TTM P/E {pe_t} | "
+                f"历史分位 {pct_t} [{iv.temperature_zone}]"
+            )
 
     text_lines.extend(_build_accounts_breakdown_text(snapshot))
 

@@ -42,6 +42,32 @@ class BenchmarkDrawdownSnapshot(BaseModel):
     warnings: list[str] = Field(default_factory=list)
 
 
+class IndexValuationSnapshot(BaseModel):
+    """Display-only broad index TTM P/E & historical percentile snapshot (e.g. Danjuan)."""
+
+    index_code: str
+    etf_symbol: str
+    name: str
+    pe_ttm: Decimal | None = None
+    pe_percentile_pct: Decimal | None = None
+    pb: Decimal | None = None
+    pb_percentile_pct: Decimal | None = None
+    as_of_date: str | None = None
+    source: str = "danjuan"
+    fetch_error: str | None = None
+
+    @property
+    def temperature_zone(self) -> str:
+        """Return 3-tier temperature label based on PE percentile (<30% / 30-70% / >70%)."""
+        if self.pe_percentile_pct is None:
+            return "未知"
+        if self.pe_percentile_pct < Decimal("30"):
+            return "偏低"
+        if self.pe_percentile_pct <= Decimal("70"):
+            return "适中"
+        return "偏高"
+
+
 class DCARoutingLine(BaseModel):
     """Single ETF allocation line within a monthly DCA routing plan."""
 

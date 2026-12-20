@@ -206,3 +206,35 @@ def test_cli_route_dca_and_macro_shield_offline(capsys, tmp_path: Path) -> None:
     assert rc_sh == 0
     sh_out = json.loads(capsys.readouterr().out)
     assert sh_out["regime"] in {r.value for r in ShieldRegime}
+
+
+def test_index_valuation_thermometer_rendering_and_graceful_fallback() -> None:
+    from investment_agent.briefing.generator import _render_index_valuations_html
+    from investment_agent.data_sources.market_data import fetch_core_index_valuations
+    from investment_agent.strategy.models import IndexValuationSnapshot
+
+    offline_items = fetch_core_index_valuations(offline=True)
+    assert len(offline_items) == 2
+    assert offline_items[0].etf_symbol == "VOO"
+    assert offline_items[0].temperature_zone == "偏低"
+    assert offline_items[1].etf_symbol == "QQQM"
+    assert offline_items[1].temperature_zone == "偏低"
+
+    html = _render_index_valuations_html(offline_items)
+    assert "🌡️ 宽基指数估值温度计" in html
+    assert "标普500" in html and "VOO" in html
+    assert "纳指100" in html and "QQQM" in html
+    assert "绝不因高估卖出核心 ETF" in html
+
+    # Graceful N/A fallback when fetch fails
+    failed = IndexValuationSnapshot(
+        index_code="SP500",
+        etf_symbol="VOO",
+        name="标普500",
+        fetch_error="拉取失败: URLError",
+    )
+    assert failed.temperature_zone == "未知"
+    html_fail = _render_index_valuations_html([failed])
+    assert "N/A" in html_fail
+    assert "拉取失败: URLError" in html_fail
+
