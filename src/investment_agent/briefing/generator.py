@@ -115,17 +115,30 @@ def _concise_rec_note(rec: PDIRecommendation) -> str:
         return f"已认知例外静默中 ({rec.active_override_id})"
     if rec.override_status_note and "INVALIDATED" in rec.override_status_note:
         return f"例外失效已唤醒：{rec.override_status_note[:70]}"
+
+    suffix_parts: list[str] = []
+    if rec.satellite_gate is not None:
+        if rec.percentile_confidence:
+            suffix_parts.append(f"置信:{rec.percentile_confidence}")
+        if rec.unfreeze_conditions:
+            uf_text = "；".join(rec.unfreeze_conditions[:2])
+            if len(rec.unfreeze_conditions) > 2:
+                uf_text += f" 等{len(rec.unfreeze_conditions)}项"
+            suffix_parts.append(f"解封:{uf_text}")
+    suffix = f" [{' | '.join(suffix_parts)}]" if suffix_parts else ""
+
     if rec.conflict_resolution_note:
         note = rec.conflict_resolution_note
         if len(note) > 85:
-            return note[:82] + "..."
-        return note
+            note = note[:82] + "..."
+        return f"{note}{suffix}"
     if rec.buy_zone_price is not None:
-        return f"30% 分位买入线 ${rec.buy_zone_price}"
+        return f"30% 分位买入线 ${rec.buy_zone_price}{suffix}"
     if rec.evidence:
         first = rec.evidence[0]
-        return first[:82] + ("..." if len(first) > 85 else "")
-    return "常规持有"
+        base = first[:82] + ("..." if len(first) > 85 else "")
+        return f"{base}{suffix}"
+    return f"常规持有{suffix}"
 
 
 def _compute_staleness_warning(snapshot: PortfolioSnapshot) -> str | None:

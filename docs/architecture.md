@@ -1,36 +1,38 @@
-# System Architecture (V1.0)
+# System Architecture (PRD v1.6.1)
 
-Reference: [Personal Investment Agent — 产品需求文档 (PRD) v1.2](https://docs.google.com/document/d/1K0IgSPZ8C5N1xXpB6eI7IoZT5rS7ZSOD5oLf9Uv5DiQ/edit?tab=t.0)
+Reference: [Personal Investment Agent — PRD v1.6.1](https://docs.google.com/document/d/1K0IgSPZ8C5N1xXpB6eI7IoZT5rS7ZSOD5oLf9Uv5DiQ/edit?tab=t.1dworxekk97e)
 
-## Four-Layer Decoupled Architecture
+## Dual-Track Decoupled Architecture
 
-1. **Deterministic Calculation & Dual Storage (`src/investment_agent/` + Supabase PostgreSQL + Google Sheets)**
-   - All CSV parsing, transaction deduplication, cross-broker internal transfer detection, reconciliation, `Decimal` arithmetic, and P0–P4 conflict resolution live in pure, unit-tested Python.
+1. **Deterministic Calculation & Storage Layer (`src/investment_agent/` + Supabase PostgreSQL)**
+   - All CSV / MCP / SnapTrade ingestion, transaction deduplication, cross-broker internal transfer detection, reconciliation, `Decimal` arithmetic, pure-deficit DCA routing, 52W drawdown SGOV shield, SEC Form 12b-25 checks, and P0–P3 / 4-state satellite gate live in pure, unit-tested Python.
    - Core relational history (`accounts`, `portfolio_snapshots`, `positions`, `tax_lots`, `transactions`, `cash_balances`, `market_prices`, `investment_theses`, `valuation_snapshots`, `recommendations`, `decision_logs`, `data_quality_logs`) resides in **Supabase PostgreSQL** (`supabase/migrations/20261127000001_v1_core_schema.sql`), portable to Google Cloud SQL.
-   - Flexible IPS parameters, manual thesis/valuation inputs, and quick decision tracking live in the companion **Google Sheets** workbook (`docs/google_sheets_template.md`).
-2. **Service / API Boundary & Interactive Dashboard (Phase 2 — Implemented)**
-   - Stateless FastAPI REST API (`src/investment_agent/api/`) exposes deterministic Python engines and repository queries (`/api/v1/health`, `/api/v1/portfolio/overview`, `/api/v1/strategy/macro-dca`, `/api/v1/pdi/recommendations`, `/api/v1/pdi/pre-trade-challenge`, `/api/v1/decisions`) without storing broker credentials or auto-trading tools (`RECOMMEND_ONLY`).
-   - Streamlit + Plotly interactive Dashboard (`src/investment_agent/dashboard/`) consumes the REST API over HTTP and uses client-side `@st.cache_data` + explicit refresh.
-3. **Antigravity Skills Orchestration (`skill/`)**
-   - `skill/` contains the intact Value Investing Agent Team research framework (`SKILL.md` + `references/`).
-   - Used for deep-dive moat, earnings quality, capital allocation, multi-method valuation, contrarian edge, and investment memo workflows.
-4. **Scheduled Automation & Email Briefing (Phase 2)**
-    - GitHub Actions runs CI (`ruff` + `pytest`), drives the 06:00 PT daily market-close refresh, Data Quality check, and read-only Email/Gmail briefing (`--no-record-ledger`), and provides manual `workflow_dispatch` decision/override recording via `.github/workflows/record_decision.yml`.
+   - `401(k)` accounts are excluded from strategy/PDI calculations; missing cost basis in tax-advantaged accounts is a non-blocking warning and broker NAV is carried forward on live price refresh.
+   - Retired in PRD v1.6 to eliminate engineering maintenance tax (`SYS-01`): `api/`, `dashboard/`, `.github/workflows/record_decision.yml`, `outcomes.py`, `patterns.py`, `knowledge/lessons/`, FMP 5-point P/E, P4 technicals, and the tri-factor macro shield.
+2. **AI Cognitive Research Layer (`skill/` + `knowledge/dossiers/`)**
+   - `skill/SKILL.md` (v1.2.1) handles business tear-label classification (`SINGLE_ENGINE` / `DUAL_ENGINE` / `MULTI_ENGINE_CONGLOMERATE` / `LOSS_MAKING_FALLBACK`), cyclicality, dynamic window locking, `percentile_confidence` decoupling, absolute/cyclical guardrails, TTM OCF/FCF checkup, and Feynman Check.
+   - Writes structured YAML Frontmatter into `knowledge/dossiers/<TICKER>.md` as a read-only contract consumed by the Python deterministic layer; never overrides P0/P1 or SEC Form 12b-25 circuit breakers.
+3. **Scheduled Automation & Email Briefing (`.github/workflows/`)**
+   - GitHub Actions runs CI (`ruff` + `pytest`) and sends the read-only HTML briefing email via `.github/workflows/daily_briefing.yml` (Tue / Thu / Sun at 06:00 PT, `--no-record-ledger`).
+   - All dossier and override changes are edited directly in Markdown/YAML and committed to Git.
 
-## PRD v1.5 Additions (Lean Compound Knowledge & Safeguards)
+## Lean Compound Knowledge & Safeguards (PRD v1.6.1)
 
-- **P2 Fundamental Vigil & SEC EDGAR**: Equity positions check `ThesisRecord.last_reviewed` (120-day staleness and latest SEC filing lag cap `Strong Buy -> Accumulate`) and SEC EDGAR quarterly FCF red flags (`>=2` consecutive negative quarters trigger `WATCH` downgrade + 5-card checkup prompt).
-- **Lean Compound Knowledge (`knowledge/`, `src/investment_agent/knowledge/`)**:
-  - `overrides.yaml`: Time-bounded (`TTL <= 180d`) thesis/valuation overrides with mandatory invalidation triggers (never silences P0 or P2 `INVALIDATED`).
-  - `ledger/`, `outcomes.jsonl`, `outcomes.py`, `patterns.py`: Signal ledger, monthly/quarterly outcome grading (`validated` / `falsified` / `missed_upside`), and pattern detection (`detect-patterns`, `knowledge-status`).
-  - `dossiers/`, `lessons/`, `industries/`: Markdown dossiers (5-card traffic-light checkup), Feynman-check lessons, and Industry-First research tracks (`skill/industry/SKILL.md`, `skill/retrospective/SKILL.md`).
-- **Retirement Goal Tracker (`src/investment_agent/goal_tracker/`)**: 15-year monthly-compounding projection and 3-lever sensitivity analysis (`simulate-goal`), plus calibrated thresholds in `engine_calibration` (`config/investment_constitution.yaml`).
-- **30-Day Observation Mode & Known Limitations**: Daily briefing enters observation mode when broker snapshots are >30 days stale, suppressing urgent buy/sell cards. Systematic boundaries (SYS-01 to SYS-05) are tracked in [`docs/known_limitations.md`](known_limitations.md).
+- **Minimalist Git-Backed Knowledge (`knowledge/`, `src/investment_agent/knowledge/`)**:
+  - `dossiers/<TICKER>.md`: Extended Frontmatter contract (`last_reviewed`, `valid_until`, `effective_window_start`, `window_locked_in_dossier`, `primary_gate_metric`, `percentile_confidence`, `buy_zone_price`, `business_cyclicality`, `circuit_breaker_flags`, `unfreeze_conditions`, `research_signal`).
+  - `overrides.yaml`: Time-bounded (`TTL <= 180d`) overrides with mandatory invalidation triggers (never silences P0, P2 `INVALIDATED`, or `CIRCUIT_BREAKER_HOLD`).
+  - `industries/`: Industry-First research tracks (`skill/industry/SKILL.md`).
+- **Retirement Goal Tracker (`src/investment_agent/goal_tracker/`)**: 15-year `$2M` monthly-compounding projection and 3-lever sensitivity analysis (`simulate-goal`).
+- **30-Day Observation Mode & Known Limitations**: Daily briefing enters observation mode when broker snapshots are >30 days stale. Systematic boundaries (`SYS-01` to `SYS-05`) are tracked in [`docs/known_limitations.md`](known_limitations.md).
 
-## P0–P4 Deterministic Conflict Resolution Matrix (PRD §4.2)
+## P0–P3 Deterministic Conflict Resolution & 4-State Satellite Gate
 
-- **P0 (Highest) — Data Quality Gate**: Any critical failure (empty portfolio, missing quantity/cost basis, position or cash reconciliation mismatch, tax lot mismatch, stale market price > 1 trading day, or transaction ID conflict) immediately **blocks formal buy/sell recommendations**.
-- **P1 — IPS Hard Constraints**: Confirmed concentration caps, cash floors, and hard prohibitions (`RECOMMEND_ONLY`, no auto-trading). Pending parameters (`PENDING_CONFIRMATION`, `blocking: false`) are surfaced as informational only.
-- **P2 — Fundamental Thesis Validity**: Structural thesis invalidation blocks `Strong Buy` / `Accumulate`.
-- **P3 — Valuation Margin of Safety**: Bear / Base / Bull anchors determine five-tier action.
-- **P4 (Lowest) — Market Sentiment**: Auxiliary pacing and Pre-Trade Challenge trigger only; never overrides P1–P3.
+- **P0 (Highest) — Data Quality Gate**: Any critical failure (empty portfolio, missing quantity/cost basis in taxable accounts, reconciliation mismatch, stale market price > 1 trading day, or transaction ID conflict) immediately **blocks formal recommendations**.
+- **P1 — Independent Hard-Constraint Alerts**: Single-stock `> 15%`, sector cap, cash floor, and prohibited assets (`0%` red line) are emitted as independent `P1Alert` banners so they never overwrite satellite circuit breakers.
+- **P2 / Node 3 — Satellite 4-State Gate (strict priority)**:
+  1. `CIRCUIT_BREAKER_HOLD` (SEC EDGAR Form 12b-25 `NT 10-K`/`NT 10-Q`, Dossier `circuit_breaker_flags`, or pending `unfreeze_conditions`)
+  2. `GRAY_DATA_MISSING` (missing/stale dossier `> 120d`, past `valid_until`, earlier than latest 10-K/10-Q, or missing `buy_zone_price` / `percentile_confidence`)
+  3. `YELLOW_ANTI_FOMO` (`current_price >= buy_zone_price`, `LOW` confidence `< 12` quarters, or AI `YELLOW_ANTI_FOMO` guardrail)
+  4. `GREEN_BUY_ZONE` (no breaker, `HIGH` confidence, `current_price < buy_zone_price`)
+- **P3 — Core ETF Protection Law**: Broad Core ETFs (`VOO` / `QQQM` / `SCHD` / `VXUS`) are never trimmed on valuation; monthly DCA routes strictly by underweight deficit, and SGOV deploys only on `VOO` 52W drawdown (`-15%` / `-20%` / `-25%`, `0.5%` floor).
+

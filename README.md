@@ -1,34 +1,38 @@
 # Personal Investment Agent
 
-A deterministic, recommend-only personal investment decision and portfolio management system built around [Personal Investment Agent — 产品需求文档 (PRD) v1.2](https://docs.google.com/document/d/1K0IgSPZ8C5N1xXpB6eI7IoZT5rS7ZSOD5oLf9Uv5DiQ/edit?tab=t.0).
+A deterministic, recommend-only personal investment decision and portfolio management system aligned with **PRD v1.6.1** and **Valuation Skill v1.2.1** (source doc: [Personal Investment Agent — 产品需求文档](https://docs.google.com/document/d/1K0IgSPZ8C5N1xXpB6eI7IoZT5rS7ZSOD5oLf9Uv5DiQ/edit?tab=t.1dworxekk97e)).
 
-> **Note on `skill/`:** The existing [skill/SKILL.md](skill/SKILL.md) and its `references/` framework remain completely intact and serve as the institutional value-investing research methodology reference.
+> **Cognitive Research Layer (`skill/`):** [skill/SKILL.md](skill/SKILL.md) (v1.2.1) and its `references/` implement the first-principles 3-node valuation & circuit-breaker framework (`run_mode`, single/dual-engine tear-label, dynamic window locking, `percentile_confidence` decoupling, absolute/cyclical guardrails, TTM OCF/FCF checkup, and Feynman Check).
 >
-> **Personal Investment Insights Reference（个人投资心得）:** See [docs/investment_insights_reference.md](docs/investment_insights_reference.md) for the structured index and project integration map of the live personal handbook [估值的艺术-公司估值方法手册](https://docs.google.com/document/d/1pRrAZlVEdUY6kbWvhtjHUKVbUzGxma-if-TX9rd-v84/edit?tab=t.0) (covering valuation methods, 《投资心理学》 behavioral finance rules, Buffett / 5+2 research frameworks, and MCD/LLY/PLTR case studies), and [docs/investment_consensus_matrix.md](docs/investment_consensus_matrix.md) for the 10-book cross-school consensus matrix mapped to the P0–P4 decision engine.
+> **Personal Investment Insights Reference（个人投资心得）:** See [docs/investment_insights_reference.md](docs/investment_insights_reference.md) for the structured index of the live handbook [估值的艺术-公司估值方法手册](https://docs.google.com/document/d/1pRrAZlVEdUY6kbWvhtjHUKVbUzGxma-if-TX9rd-v84/edit?tab=t.0), and [docs/investment_consensus_matrix.md](docs/investment_consensus_matrix.md) for the 11-classic cross-school consensus matrix.
 
-## Current Scope Implemented (Phase 0 – Phase 2 + Robinhood Zero-CSV Sync)
+## Current Scope (PRD v1.6.1 + Multi-Broker Sync)
 
-- **Phase 0 — Foundation & Constitution**:
+- **Foundation & Constitution**:
   - `config/investment_constitution.yaml` + Pydantic validator enforcing `RECOMMEND_ONLY` mode and keeping unconfirmed IPS thresholds (`PENDING_CONFIRMATION`, `blocking: false`) non-blocking.
-  - Standard PostgreSQL 17 schema migration in `supabase/migrations/20261127000001_v1_core_schema.sql` (all 12 V1.0 tables, FK indexes, `numeric` precision, and RLS enabled) plus Data API exposure lockdown in `supabase/migrations/20261127000002_revoke_anon_authenticated_grants.sql`.
+  - PostgreSQL 17 schema migrations in `supabase/migrations/` (`numeric` precision, FK indexes, RLS enabled, and anon/authenticated grant lockdown).
   - Companion Google Sheets template specification in `docs/google_sheets_template.md`.
-- **Phase 1 — Portfolio Data, Reconciliation & P0 Data Quality Gate**:
-  - **Fidelity & Robinhood CSV Parsers**: Positions (including cash/core money-market sweeps like `SPAXX**` and `CASH`) and transaction histories (including multi-line descriptions and accounting negatives).
-  - **Zero-CSV Robinhood Read-Only MCP Layer**: `robinhood-readonly-mcp` stdio proxy (blocks all order/transfer/write tools at protocol level; compatible with both `robinhood-for-agents` Standard/Web modes and `robinhood-mcp`) + `sync-robinhood` pipeline pushing normalized, reconciled snapshots to Supabase ([docs/robinhood_mcp_setup.md](docs/robinhood_mcp_setup.md)).
-  - **Transaction Deduplication & Internal Transfer Detection**: SHA-256 deterministic fingerprinting, `broker_tx_id` conflict detection, and cross-broker transfer exclusion from `net_external_contributions`.
-  - **P0 Data Quality Gate**: Blocks formal recommendations (`DataQualityBlockedError`) on critical anomalies or stale prices (`> 1` trading day).
-- **Phase 2 — Analytics, PDI Conflict Resolution, Daily Briefing & Web Service**:
-  - Exact `Decimal` analytics (`XIRR`, `TWR`, `CAGR`, drawdown, IPS constraint checks).
-  - Deterministic P0–P4 PDI decision engine, 5-question Pre-Trade Challenge, three-state decision journal, and `daily-briefing` supporting both CSV and `--source supabase` + live `yfinance` closing price refresh.
-  - **Stateless REST API (`src/investment_agent/api/`)**: FastAPI `/api/v1/*` endpoints (`/health`, `/portfolio/overview`, `/strategy/macro-dca`, `/pdi/recommendations`, `/pdi/pre-trade-challenge`, `/decisions`) with OpenAPI `/docs`, strict `RECOMMEND_ONLY` posture, and optional `API_AUTH_TOKEN` header guard.
-  - **Interactive Dashboard (`src/investment_agent/dashboard/`)**: Streamlit + Plotly 3-tab UI (Portfolio Overview & P0 DQ Gate, Macro Tri-Factor Thermometer & DCA Simulator, PDI Decision Center & Pre-Trade Challenge / Decision Journal).
-- **Step A Allocation & Scheme 5+3 Fusion (Multi-Sleeve Routing + Tri-Factor SGOV Shield)**:
-  - Zero-sell underweight Core ETF monthly DCA routing (`VOO / QQQM / SCHD / VXUS`) + `5/25` threshold rebalancing (`route-dca`, `check-rebalance`, `set-allocation`).
-  - Live Macro Tri-Factor Thermometer (`macro-shield`, wired into `route-dca` & `daily-briefing`) monitoring FRED `BAA10Y` credit spread, live/Shiller `ECY` (`1/PE - DFII10`), `^VIX`, and `VOO` ATH drawdown to trigger T1 (40%) / T2 (55%) SGOV crisis deployment into underweight Core ETFs and gate SGOV refill until calm recovery (`DD > -5%` & `BAA10Y < 2.6%`).
-- **PRD v1.5 Goal Tracker, P2 SEC Vigil & Lean Compound Knowledge**:
+- **Portfolio Data, Multi-Broker Sync & P0 Data Quality Gate**:
+  - **Fidelity & Robinhood CSV Parsers**, plus **Read-Only Robinhood MCP** (`robinhood-readonly-mcp` / `sync-robinhood`, see [docs/robinhood_mcp_setup.md](docs/robinhood_mcp_setup.md)) and **Read-Only SnapTrade Fidelity** ingestion with cross-broker Supabase merge.
+  - Multi-account Roth IRA sync & per-account email breakdown with unrealized P&L (`$` and `%`); `401(k)` accounts are excluded from strategy/PDI calculations (missing cost basis treated as a non-blocking warning, broker NAV carried forward on live price refresh).
+  - SHA-256 transaction deduplication, internal transfer exclusion, and **P0 Data Quality Gate** blocking formal recommendations on critical anomalies or stale prices (`> 1` trading day).
+- **Step A Allocation (`80/5/15`) & Minimalist 52W SGOV Shield**:
+  - Pure-deficit Core ETF monthly DCA routing (`VOO / QQQM / SCHD / VXUS`, zero-sell) + `5/25` threshold rebalancing (`route-dca`, `check-rebalance`, `set-allocation`).
+  - Minimalist `VOO` 52-week drawdown SGOV ladder (`-15%` / `-20%` / `-25%`, `0.5%` operational floor) routed strictly into underweight Core ETFs (`macro-shield`).
+- **Node 3 Deterministic PDI Engine (4-State Satellite Gate)**:
+  - **Core ETFs**: Protected from valuation-based Trim (`P3_CORE_ETF_HOLD`).
+  - **Prohibited Leveraged/Thematic ETFs**: Independent P1 `EXIT_REVIEW` alert (`0%` red line).
+  - **Satellite Equities**: Locked 4-state gate with strict priority:
+    1. `CIRCUIT_BREAKER_HOLD` (SEC EDGAR Form 12b-25 `NT 10-K`/`NT 10-Q` or Dossier `circuit_breaker_flags` / pending `unfreeze_conditions`)
+    2. `GRAY_DATA_MISSING` (missing/stale dossier `> 120d`, past `valid_until`, before latest 10-K/10-Q, or missing `buy_zone_price` / `percentile_confidence`)
+    3. `YELLOW_ANTI_FOMO` (`current_price >= buy_zone_price`, `LOW` confidence `< 12` quarters, or AI `YELLOW_ANTI_FOMO` guardrail)
+    4. `GREEN_BUY_ZONE` (`HIGH` confidence, no breaker, `current_price < buy_zone_price`)
+  - P1 hard-constraint alerts (single-stock `> 15%`, sector cap, cash floor, prohibited assets) are emitted as independent banners and never overwrite satellite circuit breakers.
+- **Goal Tracker, Lean Compound Knowledge & Scheduled Briefing**:
   - 15-year `$2M` monthly-compounding projection & 3-lever sensitivity (`simulate-goal`).
-  - P2 120-day / SEC EDGAR quarterly FCF vigil, 30-day broker snapshot observation mode, and [`docs/known_limitations.md`](docs/known_limitations.md).
-  - Lean Compound Knowledge (`knowledge/`): `overrides.yaml`, `ledger/`, `outcomes.jsonl`, `dossiers/`, `lessons/`, `industries/`, and companion skills [`skill/industry/SKILL.md`](skill/industry/SKILL.md) & [`skill/retrospective/SKILL.md`](skill/retrospective/SKILL.md).
+  - Minimalist Git-backed `knowledge/` store: `dossiers/<TICKER>.md` (extended Frontmatter contract) + `overrides.yaml` (`TTL <= 180d`, never suppresses P0 or `CIRCUIT_BREAKER_HOLD`) + `industries/`.
+  - Automated read-only HTML email briefing via `.github/workflows/daily_briefing.yml` (Tue / Thu / Sun at 06:00 PT) with prominent P1 banners, 30-day observation mode, and per-account holdings breakdown.
+  - Known system boundaries are tracked in [`docs/known_limitations.md`](docs/known_limitations.md).
 
 ## Quickstart
 
@@ -41,12 +45,8 @@ uv run python -m investment_agent macro-shield
 uv run python -m investment_agent route-dca
 uv run python -m investment_agent daily-briefing --dry-run
 uv run python -m investment_agent knowledge-status
-uv run python -m investment_agent review-outcomes --offline
-uv run python -m investment_agent detect-patterns
-uv run python -m investment_agent record-decision --help
 uv run python -m investment_agent sync-robinhood --help
-uv run python -m investment_agent serve        # FastAPI REST API on http://127.0.0.1:8000 (/docs)
-uv run python -m investment_agent dashboard    # Streamlit Dashboard on http://127.0.0.1:8501 (auto-starts API)
 uv run ruff check src tests
 uv run pytest -v
 ```
+

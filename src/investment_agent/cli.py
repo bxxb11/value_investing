@@ -1317,12 +1317,6 @@ def build_parser() -> argparse.ArgumentParser:
     brief_parser.add_argument("--dry-run", action="store_true")
     brief_parser.add_argument("--as-of", type=date.fromisoformat, default=None)
     brief_parser.add_argument(
-        "--cape",
-        type=Decimal,
-        default=None,
-        help="Optional explicit Shiller CAPE override for ECY calculation.",
-    )
-    brief_parser.add_argument(
         "--knowledge-dir",
         type=Path,
         default=Path("knowledge"),

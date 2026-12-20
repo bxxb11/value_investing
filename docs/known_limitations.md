@@ -1,6 +1,6 @@
 # Known Limitations & Long-Term Risk Register
 
-**Reference:** PRD v1.5 §5 • **Last Updated:** 2026-12-15 • **Scope:** `src/investment_agent/`, `config/`, `skill/`, `.github/workflows/`
+**Reference:** PRD v1.5 §5 (updated for PRD v1.6.1 slimming) • **Last Updated:** 2026-12-20 • **Scope:** `src/investment_agent/`, `config/`, `skill/`, `.github/workflows/`
 
 This register documents known system-level architectural limitations, data-source ceilings, and operational friction identified during the 2026-12-13 Code Audit and PRD v1.5 design review. Each entry records the **short-term mitigation** (PR-1 through PR-5), the **residual risk** that cannot be eliminated without changing core constraints, and the **explicit trigger condition** for a future upgrade.
 

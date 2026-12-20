@@ -249,3 +249,21 @@ revision_history:
       gate, and VIX/VOO ATH drawdown; deploys 40% (T1) / 55% (T2) of deployable SGOV into
       underweight Core ETFs during crises and gates SGOV refill until calm recovery (DD > -5% &
       BAA10Y < 2.6%).
+  - version: "1.6.1"
+    updated_at: "2026-12-18T00:00:00-08:00"
+    summary: >
+      Aligned with PRD v1.6.1 & valuation skill v1.2.1: retired tri-factor macro shield (BAA10Y/ECY/VIX),
+      FMP 5-point P/E, P4 technicals, api/dashboard, record_decision.yml, and 30/90/180d outcome attribution.
+      Simplified Step A DCA to pure Core ETF underweight deficit routing + 52W VOO drawdown SGOV ladder
+      (-15%/-20%/-25%, 0.5% floor). Replaced satellite 5-tier actions with locked 4-state gate
+      (CIRCUIT_BREAKER_HOLD > GRAY_DATA_MISSING > YELLOW_ANTI_FOMO > GREEN_BUY_ZONE), added SEC Form 12b-25
+      auto circuit breaker, extended Dossier Frontmatter contract (valid_until, percentile_confidence,
+      unfreeze_conditions), and separated P1 alerts into independent banners.
+  - version: "1.6.2"
+    updated_at: "2026-12-20T00:00:00-08:00"
+    summary: >
+      Added read-only SnapTrade Fidelity ingestion and cross-broker Supabase merge, multi-account Roth IRA
+      sync and per-account email breakdown, unrealized P&L columns, and 401(k) exclusion from strategy/PDI
+      calculations (missing cost basis treated as non-blocking warning; broker NAV carried forward on live
+      price refresh). Scheduled briefing email Tue/Thu/Sun at 06:00 PT.
+
