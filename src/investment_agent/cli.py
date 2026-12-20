@@ -82,6 +82,7 @@ from investment_agent.pdi.engine import evaluate_portfolio_decisions
 from investment_agent.pdi.models import FundamentalsStatus, ThesisRecord, ValuationAnchor
 from investment_agent.portfolio.snapshot import (
     build_portfolio_snapshot,
+    is_401k_account,
     refresh_snapshot_with_market_prices,
     split_401k_from_snapshot,
 )
@@ -794,8 +795,11 @@ def _cmd_daily_briefing(
     use_live_prices = (data_source == "supabase") if live_prices is None else live_prices
     if use_live_prices and snapshot.positions:
         provider = market_provider or YFinanceMarketDataProvider()
-        symbols = sorted({pos.symbol for pos in snapshot.positions})
-        fetched_prices = provider.fetch_latest_prices(symbols)
+        k401_ids = {acct.account_id for acct in snapshot.accounts if is_401k_account(acct)}
+        symbols = sorted(
+            {pos.symbol for pos in snapshot.positions if pos.account_id not in k401_ids}
+        )
+        fetched_prices = provider.fetch_latest_prices(symbols) if symbols else []
         missing_sectors = [sym for sym in symbols if sym not in sectors]
         if missing_sectors:
             fetched_sectors = provider.fetch_sectors(missing_sectors)

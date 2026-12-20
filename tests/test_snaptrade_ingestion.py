@@ -403,7 +403,10 @@ def test_401k_excluded_from_decisions_and_pnl_shown_in_briefing() -> None:
     from investment_agent.briefing.generator import generate_daily_briefing
     from investment_agent.config.constitution import load_constitution
     from investment_agent.pdi.engine import evaluate_portfolio_decisions
-    from investment_agent.portfolio.snapshot import split_401k_from_snapshot
+    from investment_agent.portfolio.snapshot import (
+        refresh_snapshot_with_market_prices,
+        split_401k_from_snapshot,
+    )
 
     as_of = datetime(2026, 12, 19, 16, 0, tzinfo=UTC)
     taxable_acct = Account(
@@ -477,6 +480,23 @@ def test_401k_excluded_from_decisions_and_pnl_shown_in_briefing() -> None:
         as_of=as_of,
         reference_date=as_of.date(),
     )
+
+    # Refreshing live prices without O5L8 (non-Yahoo 401(k) trust fund) must NOT trigger P0 block
+    refreshed = refresh_snapshot_with_market_prices(
+        full_snap,
+        [
+            MarketPrice(
+                symbol="VOO",
+                price_date=as_of.date(),
+                close_price=Decimal("510"),
+                source="yfinance",
+            )
+        ],
+        reference_date=as_of.date(),
+        as_of=as_of,
+    )
+    assert refreshed.dq_report.passed is True
+    assert all(i.code != "MISSING_PRICE" for i in refreshed.dq_report.issues)
 
     decision_snap, k401_nlv = split_401k_from_snapshot(full_snap)
     assert k401_nlv == Decimal("100000.0000")

@@ -68,12 +68,33 @@ def refresh_snapshot_with_market_prices(
             )
         )
 
+    k401_ids = {acct.account_id for acct in base_snapshot.accounts if is_401k_account(acct)}
+    ref_day = reference_date or (as_of or base_snapshot.as_of).date()
+    effective_prices = list(market_prices)
+    seen_price_syms = set(price_by_symbol.keys())
+    for pos in refreshed_positions:
+        sym = pos.symbol.upper()
+        if (
+            pos.account_id in k401_ids
+            and sym not in seen_price_syms
+            and pos.market_price is not None
+        ):
+            effective_prices.append(
+                MarketPrice(
+                    symbol=pos.symbol,
+                    price_date=ref_day,
+                    close_price=pos.market_price,
+                    source="broker_nav_carryforward",
+                )
+            )
+            seen_price_syms.add(sym)
+
     refreshed = build_portfolio_snapshot(
         accounts=base_snapshot.accounts,
         positions=refreshed_positions,
         cash_balances=base_snapshot.cash_balances,
         tax_lots=base_snapshot.tax_lots,
-        market_prices=market_prices,
+        market_prices=effective_prices,
         as_of=as_of or base_snapshot.as_of,
         reference_date=reference_date,
     )
@@ -178,6 +199,10 @@ def split_401k_from_snapshot(
     kept_accounts = [a for a in snapshot.accounts if a.account_id not in k401_ids]
     kept_positions = [p for p in snapshot.positions if p.account_id not in k401_ids]
     kept_cash = [c for c in snapshot.cash_balances if c.account_id not in k401_ids]
+    kept_syms = {p.symbol.upper() for p in kept_positions}
+    k401_only_syms = {
+        p.symbol.upper() for p in snapshot.positions if p.account_id in k401_ids
+    } - kept_syms
     ref_date = snapshot.as_of.date()
     kept_prices = [
         MarketPrice(
@@ -199,6 +224,7 @@ def split_401k_from_snapshot(
             i
             for i in snapshot.dq_report.issues
             if i.account_id not in k401_ids
+            and (i.symbol is None or i.symbol.upper() not in k401_only_syms)
         ],
         as_of=snapshot.as_of,
         reference_date=ref_date,
