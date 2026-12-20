@@ -275,6 +275,13 @@ def _render_shield_html(shield_plan: ShieldDeploymentPlan | None) -> str:
         f'<strong style="font-size:13px;color:#0F172A;">{shield_plan.shield_actual_pct}% / '
         f'{shield_plan.operational_floor_pct}%</strong></td>'
         '</tr></table>'
+        '<p style="margin:8px 0 0 0;font-size:11px;color:#64748B;line-height:1.5;'
+        'background:#F8FAFC;padding:6px 10px;border-radius:6px;">'
+        '💡 <strong>大白话规则：</strong>平时留 5% SGOV 当抄底备用金，不看复杂宏观指标，只盯 '
+        f'{escape(b.benchmark_symbol)} 距一年高点跌了多少——跌不到 15% 按兵不动；跌到 '
+        '<strong>-15% / -20% / -25%</strong> 分别动用 <strong>33% / 66% / 100%</strong> '
+        f'子弹（强留 ≥ {shield_plan.operational_floor_pct}% 现金底线），且只能补欠配的核心 ETF。'
+        '</p>'
         f'{extra_block}'
         '</div>'
     )
@@ -777,9 +784,15 @@ def _render_dca_and_progress_html(
             for ln in dca_plan.lines
         )
         dca_section = (
-            f'<div style="font-size:12px;color:#475569;margin-bottom:8px;">'
+            f'<div style="font-size:12px;color:#475569;margin-bottom:6px;">'
             f'本月定投预算 <strong>{_fmt_usd(dca_plan.total_amount_usd)}</strong>'
             f'（预设：<code>{escape(dca_plan.active_preset)}</code>）</div>'
+            '<p style="margin:0 0 8px 0;font-size:11px;color:#64748B;line-height:1.5;'
+            'background:#F8FAFC;padding:6px 10px;border-radius:6px;">'
+            '💡 <strong>大白话规则：</strong>每月定投<strong>“谁落后目标比例最多就买谁，'
+            '绝不为了凑比例卖股票”</strong>（省税省手续费）。平时小波动不管，只有偏离目标 '
+            '<strong>≥ 5 个百分点</strong>或相对偏离 <strong>≥ 25%</strong> 才提醒手动再平衡。'
+            '</p>'
             '<table width="100%" cellpadding="0" cellspacing="6" border="0">'
             f'<tr>{pills}</tr></table>'
         )
