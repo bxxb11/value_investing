@@ -171,15 +171,21 @@ def _build_discipline_note(
     pdi_result: PDIRunResult,
 ) -> str:
     if shield_plan is not None and shield_plan.is_actionable_deployment:
+        if shield_plan.credit_risk_warning:
+            return (
+                "阶梯抄底 + 信用复核纪律：距历史高点(ATH)回撤已触及 SGOV 释放档位，"
+                "但高收益债利差 HY OAS 同步走阔，请先核查宏观信用与企业盈利风险再分批部署，"
+                "基础月度定投照常推进。"
+            )
         return (
-            "阶梯抄底纪律：52W 回撤已触及 SGOV 释放档位，按计划分批买入欠配核心 ETF，"
+            "阶梯抄底纪律：距历史高点(ATH)回撤已触及 SGOV 目标水位，按计划买入欠配核心 ETF，"
             "切忌临场犹豫或追逐题材股。"
         )
     if shield_plan is not None:
-        dd = shield_plan.benchmark.drawdown_52w_pct
+        dd = shield_plan.benchmark.drawdown_ath_pct
         if dd is not None and dd <= Decimal("-10.0"):
             return (
-                "高波动纪律提示：基准 ETF 52W 回撤已超 10%，尚未触及 15% 抄底线；"
+                "高波动纪律提示：基准 ETF 距历史高点(ATH)回撤已超 10%，尚未触及 15% 抄底线；"
                 "请保持定力，严格遵守纯欠配定投纪律，不提前打光 SGOV 弹药。"
             )
     if pdi_result.drawdown_review_triggered:
@@ -213,16 +219,27 @@ def _render_shield_html(shield_plan: ShieldDeploymentPlan | None) -> str:
     if shield_plan is None:
         return ""
     b = shield_plan.benchmark
-    dd = f"{b.drawdown_52w_pct}%" if b.drawdown_52w_pct is not None else "N/A"
+    dd = f"{b.drawdown_ath_pct}%" if b.drawdown_ath_pct is not None else "N/A"
     px = _fmt_usd(b.current_price) if b.current_price is not None else "N/A"
-    hi = _fmt_usd(b.high_52w) if b.high_52w is not None else "N/A"
+    ath = _fmt_usd(b.ath_price) if b.ath_price is not None else "N/A"
+    hy_oas = f"{b.hy_oas_pct}%" if b.hy_oas_pct is not None else "N/A"
 
     dd_color = "#0F172A"
-    if b.drawdown_52w_pct is not None:
-        if b.drawdown_52w_pct <= Decimal("-15.0"):
+    if b.drawdown_ath_pct is not None:
+        if b.drawdown_ath_pct <= Decimal("-15.0"):
             dd_color = "#B91C1C"
-        elif b.drawdown_52w_pct <= Decimal("-10.0"):
+        elif b.drawdown_ath_pct <= Decimal("-10.0"):
             dd_color = "#B45309"
+
+    hy_color = "#B45309" if shield_plan.credit_risk_warning else "#0F172A"
+
+    credit_banner_html = ""
+    if shield_plan.credit_risk_warning and shield_plan.credit_risk_message:
+        credit_banner_html = (
+            '<div style="background:#FFFBEB;border:1px solid #F59E0B;border-left:4px solid #D97706;'
+            'border-radius:8px;padding:8px 12px;margin:8px 0 10px 0;font-size:12px;'
+            f'color:#92400E;line-height:1.5;">{escape(shield_plan.credit_risk_message)}</div>'
+        )
 
     if shield_plan.is_actionable_deployment:
         accent = "#B91C1C" if shield_plan.regime == ShieldRegime.DEPLOY_T3 else "#C2410C"
@@ -238,49 +255,66 @@ def _render_shield_html(shield_plan: ShieldDeploymentPlan | None) -> str:
         triggers_html = "".join(
             f'<li style="margin:2px 0;">{escape(c)}</li>' for c in shield_plan.triggered_conditions
         )
+        target_cap_txt = (
+            f"目标水位 {shield_plan.target_shield_after_deploy_pct}% · "
+            if shield_plan.target_shield_after_deploy_pct is not None
+            else ""
+        )
         extra_block = (
             f'<ul style="margin:8px 0 6px 18px;padding:0;font-size:12px;color:#334155;">'
             f'{triggers_html}</ul>'
             f'<p style="margin:8px 0 4px 0;font-size:13px;color:{accent};">'
-            f'<strong>建议 SGOV 阶梯部署 ({_fmt_usd(shield_plan.recommended_deploy_usd)} | '
-            f'RECOMMEND_ONLY)：</strong></p>'
+            f'<strong>建议 SGOV 阶梯部署（{target_cap_txt}'
+            f'{_fmt_usd(shield_plan.recommended_deploy_usd)} | RECOMMEND_ONLY）：</strong></p>'
             f'<ul style="margin:4px 0 0 18px;padding:0;font-size:12px;color:#0F172A;">'
             f'{deploy_rows}</ul>'
         )
     else:
-        accent = "#1D4ED8"
+        accent = "#D97706" if shield_plan.credit_risk_warning else "#1D4ED8"
         bg = "#FFFFFF"
         badge_text = shield_plan.regime.value
         extra_block = ""
+
+    target_display = (
+        f"{shield_plan.target_shield_after_deploy_pct}%"
+        if shield_plan.target_shield_after_deploy_pct is not None
+        else f"{shield_plan.shield_target_pct}%"
+    )
 
     return (
         f'<div style="background:{bg};border:1px solid #E2E8F0;border-left:4px solid {accent};'
         'border-radius:10px;padding:14px 16px;margin:12px 0;">'
         '<table width="100%" cellpadding="0" cellspacing="0" border="0"><tr>'
-        '<td style="font-size:14px;font-weight:700;color:#0F172A;">🛡️ SGOV 52W 回撤阶梯护盾</td>'
+        '<td style="font-size:14px;font-weight:700;color:#0F172A;">🛡️ SGOV 历史高点回撤阶梯护盾</td>'
         f'<td align="right"><span style="background:{accent};color:#FFFFFF;font-size:11px;'
         f'font-weight:600;padding:3px 8px;border-radius:999px;">{escape(badge_text)}</span></td>'
         '</tr></table>'
         f'<p style="margin:8px 0 10px 0;font-size:12px;color:#475569;line-height:1.5;">'
         f'{escape(shield_plan.headline)}</p>'
+        f'{credit_banner_html}'
         '<table width="100%" cellpadding="6" cellspacing="0" border="0" '
         'style="background:#F8FAFC;border-radius:8px;text-align:center;"><tr>'
         f'<td style="font-size:11px;color:#64748B;">{escape(b.benchmark_symbol)} 现价<br>'
         f'<strong style="font-size:13px;color:#0F172A;">{escape(px)}</strong></td>'
-        f'<td style="font-size:11px;color:#64748B;">52W 高点<br>'
-        f'<strong style="font-size:13px;color:#0F172A;">{escape(hi)}</strong></td>'
-        f'<td style="font-size:11px;color:#64748B;">52W 回撤<br>'
+        f'<td style="font-size:11px;color:#64748B;">历史高点 (ATH)<br>'
+        f'<strong style="font-size:13px;color:#0F172A;">{escape(ath)}</strong></td>'
+        f'<td style="font-size:11px;color:#64748B;">距 ATH 回撤<br>'
         f'<strong style="font-size:13px;color:{dd_color};">{escape(dd)}</strong></td>'
-        f'<td style="font-size:11px;color:#64748B;">SGOV 占比 / 底线<br>'
+        f'<td style="font-size:11px;color:#64748B;">信用利差 HY OAS<br>'
+        f'<strong style="font-size:13px;color:{hy_color};">{escape(hy_oas)}</strong></td>'
+        f'<td style="font-size:11px;color:#64748B;">SGOV 现状 / 目标<br>'
         f'<strong style="font-size:13px;color:#0F172A;">{shield_plan.shield_actual_pct}% / '
-        f'{shield_plan.operational_floor_pct}%</strong></td>'
+        f'{target_display}</strong></td>'
         '</tr></table>'
         '<p style="margin:8px 0 0 0;font-size:11px;color:#64748B;line-height:1.5;'
         'background:#F8FAFC;padding:6px 10px;border-radius:6px;">'
-        '💡 <strong>大白话规则：</strong>平时留 5% SGOV 当抄底备用金，不看复杂宏观指标，只盯 '
-        f'{escape(b.benchmark_symbol)} 距一年高点跌了多少——跌不到 15% 按兵不动；跌到 '
-        '<strong>-15% / -20% / -25%</strong> 分别动用 <strong>33% / 66% / 100%</strong> '
-        f'子弹（强留 ≥ {shield_plan.operational_floor_pct}% 现金底线），且只能补欠配的核心 ETF。'
+        '💡 <strong>大白话规则：</strong>平时留 5% SGOV 当抄底备用金，只盯 '
+        f'{escape(b.benchmark_symbol)} 距<strong>历史最高点（ATH）</strong>跌了多少——'
+        '跌不到 15% 按兵不动；跌到 <strong>-15% / -20% / -25%</strong> 时分别把 SGOV 目标水位降到 '
+        '<strong>3.5% / 2.0% / 0.5%</strong>（打完即止、震荡不重复开火，强留 ≥ '
+        f'{shield_plan.operational_floor_pct}% 现金底线），且只补欠配核心 ETF。'
+        '若高收益债利差 <strong>HY OAS ≥ 6.5%</strong>，'
+        '亮黄灯提醒人工复核信用风险，基础月度定投照常。'
         '</p>'
         f'{extra_block}'
         '</div>'
@@ -1111,10 +1145,10 @@ def generate_daily_briefing(
     voo_dd_str = ""
     if (
         effective_shield is not None
-        and effective_shield.benchmark.drawdown_52w_pct is not None
+        and effective_shield.benchmark.drawdown_ath_pct is not None
     ):
         bm = effective_shield.benchmark.benchmark_symbol
-        voo_dd_str = f" · {bm}回撤 {effective_shield.benchmark.drawdown_52w_pct:.1f}%"
+        voo_dd_str = f" · {bm}距ATH回撤 {effective_shield.benchmark.drawdown_ath_pct:.1f}%"
 
     # 3-Tier Smart Subject Line (plus 30d Observation Downgrade)
     if shield_triggered and effective_shield is not None:

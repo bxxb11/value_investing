@@ -104,26 +104,27 @@ class AllocationPreset(BaseModel):
 
 
 class ShieldDeploymentConfig(BaseModel):
-    """Minimalist 52-week drawdown SGOV shield deployment ladder (PRD v1.6)."""
+    """ATH drawdown SGOV ladder with target-cap anchoring and HY OAS soft brake."""
 
     enabled: bool = True
     benchmark_symbol: str = "VOO"
     t1_drawdown_pct: Decimal = Field(default=Decimal("-15"), lt=Decimal("0"))
-    t1_deploy_fraction_pct: Decimal = Field(
-        default=Decimal("33"), gt=Decimal("0"), le=Decimal("100")
+    t1_target_shield_pct: Decimal = Field(
+        default=Decimal("3.5"), ge=Decimal("0"), le=Decimal("100")
     )
     t2_drawdown_pct: Decimal = Field(default=Decimal("-20"), lt=Decimal("0"))
-    t2_deploy_fraction_pct: Decimal = Field(
-        default=Decimal("66"), gt=Decimal("0"), le=Decimal("100")
+    t2_target_shield_pct: Decimal = Field(
+        default=Decimal("2.0"), ge=Decimal("0"), le=Decimal("100")
     )
     t3_drawdown_pct: Decimal = Field(default=Decimal("-25"), lt=Decimal("0"))
-    t3_deploy_fraction_pct: Decimal = Field(
-        default=Decimal("100"), gt=Decimal("0"), le=Decimal("100")
+    t3_target_shield_pct: Decimal = Field(
+        default=Decimal("0.5"), ge=Decimal("0"), le=Decimal("100")
     )
     min_operational_floor_pct: Decimal = Field(
         default=Decimal("0.5"), ge=Decimal("0"), lt=Decimal("5")
     )
     refill_drawdown_min_pct: Decimal = Field(default=Decimal("-5"), le=Decimal("0"))
+    hy_oas_warning_pct: Decimal = Field(default=Decimal("6.5"), gt=Decimal("0"))
     deployment_routing: str = "core_etf_routing"
 
 

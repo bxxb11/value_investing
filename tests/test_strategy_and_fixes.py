@@ -120,43 +120,73 @@ def test_pure_deficit_dca_routing_and_rebalance_5_25() -> None:
     assert by_sleeve["SATELLITE"].status == SleeveDriftStatus.OVERWEIGHT_BREACH
 
 
-def test_52w_drawdown_shield_ladder_15_20_25_and_operational_floor() -> None:
+def test_ath_drawdown_shield_target_cap_idempotency_and_hy_oas_soft_brake() -> None:
     constitution = load_constitution("config/investment_constitution.yaml")
-    snap = _build_strategy_snapshot(sgov_val=Decimal("5000"))  # 5% of $100k -> $4,500 deployable
+    snap_5pct = _build_strategy_snapshot(sgov_val=Decimal("5000"))  # 5.0% of $100k
 
     # -10% routine pullback must NOT trigger deployment
     b10 = BenchmarkDrawdownSnapshot(
-        as_of=snap.as_of,
+        as_of=snap_5pct.as_of,
         benchmark_symbol="VOO",
         current_price=Decimal("450"),
-        high_52w=Decimal("500"),
-        drawdown_52w_pct=Decimal("-10.00"),
+        ath_price=Decimal("500"),
+        drawdown_ath_pct=Decimal("-10.00"),
+        hy_oas_pct=Decimal("3.80"),
+        hy_oas_date="2026-12-18",
     )
-    p10 = evaluate_shield_deployment(snap, constitution, b10)
+    p10 = evaluate_shield_deployment(snap_5pct, constitution, b10)
     assert p10.regime == ShieldRegime.NORMAL_HOLD
     assert p10.is_actionable_deployment is False
     assert p10.recommended_deploy_usd == Decimal("0.00")
+    assert p10.credit_risk_warning is False
 
-    # -15% -> T1 (33% of $4,500 = $1,485)
-    b15 = b10.model_copy(update={"drawdown_52w_pct": Decimal("-15.00")})
-    p15 = evaluate_shield_deployment(snap, constitution, b15)
+    # -15% -> T1 brings SGOV from 5.0% to 3.5% = $1,500
+    b15 = b10.model_copy(update={"drawdown_ath_pct": Decimal("-15.00")})
+    p15 = evaluate_shield_deployment(snap_5pct, constitution, b15)
     assert p15.regime == ShieldRegime.DEPLOY_T1
+    assert p15.target_shield_after_deploy_pct == Decimal("3.50")
     assert p15.is_actionable_deployment is True
-    assert p15.recommended_deploy_usd == Decimal("1485.00")
+    assert p15.recommended_deploy_usd == Decimal("1500.00")
 
-    # -20% -> T2 (66% of $4,500 = $2,970)
-    b20 = b10.model_copy(update={"drawdown_52w_pct": Decimal("-20.00")})
-    p20 = evaluate_shield_deployment(snap, constitution, b20)
+    # Idempotency: once SGOV is already at 3.5%, staying at -15% MUST NOT fire again ($0)
+    snap_3_5pct = _build_strategy_snapshot(
+        voo_val=Decimal("21500"), sgov_val=Decimal("3500")
+    )  # 3.5% of $100k
+    p15_repeat = evaluate_shield_deployment(snap_3_5pct, constitution, b15)
+    assert p15_repeat.regime == ShieldRegime.DEPLOY_T1
+    assert p15_repeat.is_actionable_deployment is False
+    assert p15_repeat.recommended_deploy_usd == Decimal("0.00")
+    assert "无需重复开火" in p15_repeat.headline
+
+    # -20% -> T2 brings SGOV from 3.5% to 2.0% = $1,500
+    b20 = b10.model_copy(update={"drawdown_ath_pct": Decimal("-20.00")})
+    p20 = evaluate_shield_deployment(snap_3_5pct, constitution, b20)
     assert p20.regime == ShieldRegime.DEPLOY_T2
-    assert p20.recommended_deploy_usd == Decimal("2970.00")
+    assert p20.target_shield_after_deploy_pct == Decimal("2.00")
+    assert p20.recommended_deploy_usd == Decimal("1500.00")
 
-    # -25% -> T3 (100% of $4,500 = $4,500, preserving 0.5% = $500 operational floor)
-    b25 = b10.model_copy(update={"drawdown_52w_pct": Decimal("-25.00")})
-    p25 = evaluate_shield_deployment(snap, constitution, b25)
+    # -25% -> T3 brings SGOV from 5.0% to 0.5% floor = $4,500
+    b25 = b10.model_copy(update={"drawdown_ath_pct": Decimal("-25.00")})
+    p25 = evaluate_shield_deployment(snap_5pct, constitution, b25)
     assert p25.regime == ShieldRegime.DEPLOY_T3
+    assert p25.target_shield_after_deploy_pct == Decimal("0.50")
     assert p25.recommended_deploy_usd == Decimal("4500.00")
     routed_total = sum((ln.allocated_usd for ln in p25.deployment_lines), Decimal("0"))
     assert routed_total == Decimal("4500.00")
+
+    # HY OAS >= 6.5% triggers soft-brake warning WITHOUT zeroing recommended_deploy_usd
+    b15_stress = b15.model_copy(update={"hy_oas_pct": Decimal("6.85")})
+    p15_stress = evaluate_shield_deployment(snap_5pct, constitution, b15_stress)
+    assert p15_stress.credit_risk_warning is True
+    assert "6.85%" in p15_stress.credit_risk_message
+    assert p15_stress.is_actionable_deployment is True
+    assert p15_stress.recommended_deploy_usd == Decimal("1500.00")
+
+    # Graceful fallback when HY OAS is None
+    b15_no_fred = b15.model_copy(update={"hy_oas_pct": None, "hy_oas_date": None})
+    p15_no_fred = evaluate_shield_deployment(snap_5pct, constitution, b15_no_fred)
+    assert p15_no_fred.credit_risk_warning is False
+    assert p15_no_fred.recommended_deploy_usd == Decimal("1500.00")
 
 
 def test_cli_route_dca_and_macro_shield_offline(capsys, tmp_path: Path) -> None:

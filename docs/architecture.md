@@ -34,5 +34,5 @@ Reference: [Personal Investment Agent — PRD v1.6.1](https://docs.google.com/do
   2. `GRAY_DATA_MISSING` (missing/stale dossier `> 120d`, past `valid_until`, earlier than latest 10-K/10-Q, or missing `buy_zone_price` / `percentile_confidence`)
   3. `YELLOW_ANTI_FOMO` (`current_price >= buy_zone_price`, `LOW` confidence `< 12` quarters, or AI `YELLOW_ANTI_FOMO` guardrail)
   4. `GREEN_BUY_ZONE` (no breaker, `HIGH` confidence, `current_price < buy_zone_price`)
-- **P3 — Core ETF Protection Law**: Broad Core ETFs (`VOO` / `QQQM` / `SCHD` / `VXUS`) are never trimmed on valuation; monthly DCA routes strictly by underweight deficit, and SGOV deploys only on `VOO` 52W drawdown (`-15%` / `-20%` / `-25%`, `0.5%` floor).
+- **P3 — Core ETF Protection Law**: Broad Core ETFs (`VOO` / `QQQM` / `SCHD` / `VXUS`) are never trimmed on valuation; monthly DCA routes strictly by underweight deficit, and SGOV deploys via `VOO` ATH drawdown target-cap anchoring (`-15%` → `3.5%`, `-20%` → `2.0%`, `-25%` → `0.5%` floor) with a FRED `HY OAS >= 6.5%` soft-brake warning.
 

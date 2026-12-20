@@ -29,13 +29,15 @@ class ShieldRegime(StrEnum):
 
 
 class BenchmarkDrawdownSnapshot(BaseModel):
-    """52-week drawdown observation for the benchmark ETF (e.g. VOO)."""
+    """All-Time High (ATH) drawdown & FRED HY OAS observation for the benchmark ETF (e.g. VOO)."""
 
     as_of: datetime
     benchmark_symbol: str = "VOO"
     current_price: Decimal | None = None
-    high_52w: Decimal | None = None
-    drawdown_52w_pct: Decimal | None = None
+    ath_price: Decimal | None = None
+    drawdown_ath_pct: Decimal | None = None
+    hy_oas_pct: Decimal | None = None
+    hy_oas_date: str | None = None
     source: str = "yfinance"
     warnings: list[str] = Field(default_factory=list)
 
@@ -51,7 +53,7 @@ class DCARoutingLine(BaseModel):
 
 
 class ShieldDeploymentPlan(BaseModel):
-    """Deterministic 52-week drawdown SGOV shield evaluation and crisis routing plan."""
+    """ATH drawdown SGOV shield plan with target-cap anchoring and HY OAS soft brake."""
 
     as_of: datetime
     execution_mode: str = "RECOMMEND_ONLY"
@@ -63,8 +65,10 @@ class ShieldDeploymentPlan(BaseModel):
     operational_floor_pct: Decimal
     shield_value_usd: Decimal
     deployable_shield_usd: Decimal
+    target_shield_after_deploy_pct: Decimal | None = None
     recommended_deploy_usd: Decimal = Decimal("0.00")
-    deploy_fraction_pct: Decimal = Decimal("0")
+    credit_risk_warning: bool = False
+    credit_risk_message: str = ""
     refill_gate_open: bool = True
     refill_paused: bool = False
     triggered_conditions: list[str] = Field(default_factory=list)

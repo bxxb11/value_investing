@@ -16,9 +16,9 @@ A deterministic, recommend-only personal investment decision and portfolio manag
   - **Fidelity & Robinhood CSV Parsers**, plus **Read-Only Robinhood MCP** (`robinhood-readonly-mcp` / `sync-robinhood`, see [docs/robinhood_mcp_setup.md](docs/robinhood_mcp_setup.md)) and **Read-Only SnapTrade Fidelity** ingestion with cross-broker Supabase merge.
   - Multi-account Roth IRA sync & per-account email breakdown with unrealized P&L (`$` and `%`); `401(k)` accounts are excluded from strategy/PDI calculations (missing cost basis treated as a non-blocking warning, broker NAV carried forward on live price refresh).
   - SHA-256 transaction deduplication, internal transfer exclusion, and **P0 Data Quality Gate** blocking formal recommendations on critical anomalies or stale prices (`> 1` trading day).
-- **Step A Allocation (`80/5/15`) & Minimalist 52W SGOV Shield**:
+- **Step A Allocation (`80/5/15`) & Hardened ATH SGOV Shield**:
   - Pure-deficit Core ETF monthly DCA routing (`VOO / QQQM / SCHD / VXUS`, zero-sell) + `5/25` threshold rebalancing (`route-dca`, `check-rebalance`, `set-allocation`).
-  - Minimalist `VOO` 52-week drawdown SGOV ladder (`-15%` / `-20%` / `-25%`, `0.5%` operational floor) routed strictly into underweight Core ETFs (`macro-shield`).
+  - `VOO` All-Time High (ATH) drawdown SGOV ladder with idempotent target-cap anchoring (`-15%` → `3.5%`, `-20%` → `2.0%`, `-25%` → `0.5%` floor) + FRED `HY OAS (BAMLH0A0HYM2 >= 6.5%)` credit-risk soft brake, routed strictly into underweight Core ETFs (`macro-shield`).
 - **Node 3 Deterministic PDI Engine (4-State Satellite Gate)**:
   - **Core ETFs**: Protected from valuation-based Trim (`P3_CORE_ETF_HOLD`).
   - **Prohibited Leveraged/Thematic ETFs**: Independent P1 `EXIT_REVIEW` alert (`0%` red line).

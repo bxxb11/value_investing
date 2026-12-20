@@ -107,19 +107,20 @@ allocation_strategy:
   min_dca_ticket_usd: 150
   rebalance_abs_band_pct: 5
   rebalance_rel_band_pct: 25
-  # PRD v1.6: Minimalist 52-week drawdown SGOV shield ladder (-15% / -20% / -25%)
-  # routed strictly through underweight Core ETF sleeve logic (zero-sell, zero-satellite).
+  # Hardened ATH drawdown SGOV shield ladder (-15% -> 3.5% / -20% -> 2.0% / -25% -> 0.5%)
+  # with idempotent target-cap anchoring and FRED HY OAS (>= 6.5%) credit-risk soft brake.
   shield_deployment:
     enabled: true
     benchmark_symbol: "VOO"
     t1_drawdown_pct: -15
-    t1_deploy_fraction_pct: 33
+    t1_target_shield_pct: 3.5
     t2_drawdown_pct: -20
-    t2_deploy_fraction_pct: 66
+    t2_target_shield_pct: 2.0
     t3_drawdown_pct: -25
-    t3_deploy_fraction_pct: 100
+    t3_target_shield_pct: 0.5
     min_operational_floor_pct: 0.5
     refill_drawdown_min_pct: -5
+    hy_oas_warning_pct: 6.5
     deployment_routing: "core_etf_routing"
   prohibited_symbols:
     - TQQQ

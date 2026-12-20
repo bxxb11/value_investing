@@ -24,7 +24,8 @@ from investment_agent.config.constitution import (
 from investment_agent.data_sources.market_data import (
     MarketDataProvider,
     YFinanceMarketDataProvider,
-    fetch_benchmark_52w_drawdown,
+    fetch_benchmark_ath_drawdown,
+    fetch_fred_hy_oas,
 )
 from investment_agent.data_sources.sec_edgar import FundamentalSummary, SecEdgarClient
 from investment_agent.decisions.challenge import generate_pre_trade_challenge
@@ -701,19 +702,28 @@ def _build_benchmark_drawdown(
             as_of=as_of,
             benchmark_symbol=benchmark_symbol.upper(),
             current_price=Decimal("520.00"),
-            high_52w=Decimal("540.00"),
-            drawdown_52w_pct=Decimal("-3.70"),
+            ath_price=Decimal("540.00"),
+            drawdown_ath_pct=Decimal("-3.70"),
+            hy_oas_pct=Decimal("3.40"),
+            hy_oas_date=as_of.date().isoformat(),
             source="offline_sample",
         )
-    px, hi, dd = fetch_benchmark_52w_drawdown(benchmark_symbol)
-    warnings = [] if dd is not None else [f"未能获取 {benchmark_symbol} 52W 历史收盘价。"]
+    px, ath, dd = fetch_benchmark_ath_drawdown(benchmark_symbol)
+    hy_oas, hy_oas_dt = fetch_fred_hy_oas()
+    warnings: list[str] = []
+    if dd is None:
+        warnings.append(f"未能获取 {benchmark_symbol} 历史最高点(ATH)收盘价。")
+    if hy_oas is None:
+        warnings.append("未能拉取 FRED HY OAS (BAMLH0A0HYM2)，信用风险软刹车暂降级显示 N/A。")
     return BenchmarkDrawdownSnapshot(
         as_of=as_of,
         benchmark_symbol=benchmark_symbol.upper(),
         current_price=px,
-        high_52w=hi,
-        drawdown_52w_pct=dd,
-        source="yfinance",
+        ath_price=ath,
+        drawdown_ath_pct=dd,
+        hy_oas_pct=hy_oas,
+        hy_oas_date=hy_oas_dt,
+        source="yfinance+fred",
         warnings=warnings,
     )
 
@@ -943,9 +953,20 @@ def _cmd_daily_briefing(
                     {
                         "regime": shield_plan.regime.value,
                         "benchmark_symbol": shield_plan.benchmark.benchmark_symbol,
-                        "drawdown_52w_pct": (
-                            str(shield_plan.benchmark.drawdown_52w_pct)
-                            if shield_plan.benchmark.drawdown_52w_pct is not None
+                        "drawdown_ath_pct": (
+                            str(shield_plan.benchmark.drawdown_ath_pct)
+                            if shield_plan.benchmark.drawdown_ath_pct is not None
+                            else None
+                        ),
+                        "hy_oas_pct": (
+                            str(shield_plan.benchmark.hy_oas_pct)
+                            if shield_plan.benchmark.hy_oas_pct is not None
+                            else None
+                        ),
+                        "credit_risk_warning": shield_plan.credit_risk_warning,
+                        "target_shield_after_deploy_pct": (
+                            str(shield_plan.target_shield_after_deploy_pct)
+                            if shield_plan.target_shield_after_deploy_pct is not None
                             else None
                         ),
                         "recommended_deploy_usd": str(shield_plan.recommended_deploy_usd),

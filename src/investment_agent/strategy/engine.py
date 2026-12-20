@@ -202,30 +202,45 @@ def evaluate_shield_deployment(
             headline="SGOV 安全垫自动部署已关闭（仅静态持盾）。",
         )
 
-    dd = benchmark.drawdown_52w_pct
+    dd = benchmark.drawdown_ath_pct
     triggered: list[str] = []
     notes: list[str] = list(benchmark.warnings)
 
+    credit_risk_warning = False
+    credit_risk_message = ""
+    if benchmark.hy_oas_pct is not None and benchmark.hy_oas_pct >= cfg.hy_oas_warning_pct:
+        credit_risk_warning = True
+        dt_suffix = f"（{benchmark.hy_oas_date}）" if benchmark.hy_oas_date else ""
+        credit_risk_message = (
+            f"⚠️ 信用风险软刹车提示：美国高收益债利差 HY OAS 达 {benchmark.hy_oas_pct}%{dt_suffix}"
+            f"（≥ {cfg.hy_oas_warning_pct}% 警戒线），可能处于系统性信用收紧或盈利下修期。"
+            "保留阶梯测算供人工复核，建议放慢抄底节奏或分批确认；基础月度定投照常推进。"
+        )
+        notes.append(credit_risk_message)
+
     regime = ShieldRegime.NORMAL_HOLD
-    deploy_frac = _ZERO
+    tier_target_pct: Decimal | None = None
 
     if dd is not None and dd <= cfg.t3_drawdown_pct:
         regime = ShieldRegime.DEPLOY_T3
-        deploy_frac = cfg.t3_deploy_fraction_pct
+        tier_target_pct = _q2(max(cfg.t3_target_shield_pct, op_floor_pct))
         triggered.append(
-            f"{benchmark.benchmark_symbol} 52W 回撤 {dd}% <= {cfg.t3_drawdown_pct}% (T3 深度危机档)"
+            f"{benchmark.benchmark_symbol} 距历史高点(ATH)回撤 {dd}% <= {cfg.t3_drawdown_pct}% "
+            f"(T3 深度危机档 → SGOV 目标水位 {tier_target_pct}%)"
         )
     elif dd is not None and dd <= cfg.t2_drawdown_pct:
         regime = ShieldRegime.DEPLOY_T2
-        deploy_frac = cfg.t2_deploy_fraction_pct
+        tier_target_pct = _q2(max(cfg.t2_target_shield_pct, op_floor_pct))
         triggered.append(
-            f"{benchmark.benchmark_symbol} 52W 回撤 {dd}% <= {cfg.t2_drawdown_pct}% (T2 中度回撤档)"
+            f"{benchmark.benchmark_symbol} 距历史高点(ATH)回撤 {dd}% <= {cfg.t2_drawdown_pct}% "
+            f"(T2 中度回撤档 → SGOV 目标水位 {tier_target_pct}%)"
         )
     elif dd is not None and dd <= cfg.t1_drawdown_pct:
         regime = ShieldRegime.DEPLOY_T1
-        deploy_frac = cfg.t1_deploy_fraction_pct
+        tier_target_pct = _q2(max(cfg.t1_target_shield_pct, op_floor_pct))
         triggered.append(
-            f"{benchmark.benchmark_symbol} 52W 回撤 {dd}% <= {cfg.t1_drawdown_pct}% (T1 阶梯抄底档)"
+            f"{benchmark.benchmark_symbol} 距历史高点(ATH)回撤 {dd}% <= {cfg.t1_drawdown_pct}% "
+            f"(T1 阶梯抄底档 → SGOV 目标水位 {tier_target_pct}%)"
         )
 
     refill_gate_open = True
@@ -237,7 +252,7 @@ def evaluate_shield_deployment(
                 refill_gate_open = False
                 refill_paused = True
                 notes.append(
-                    f"暂缓回补 SGOV：{benchmark.benchmark_symbol} 52W 回撤 {dd}% "
+                    f"暂缓回补 SGOV：{benchmark.benchmark_symbol} 距 ATH 回撤 {dd}% "
                     f"仍深于 {cfg.refill_drawdown_min_pct}%，月度定投继续买入低配 Core ETF。"
                 )
             else:
@@ -248,20 +263,22 @@ def evaluate_shield_deployment(
                 )
         else:
             notes.append(
-                f"常态巡航：{benchmark.benchmark_symbol} 52W 回撤 {_fmt_opt(dd, '%')} "
+                f"常态巡航：{benchmark.benchmark_symbol} 距 ATH 回撤 {_fmt_opt(dd, '%')} "
                 f"未触及 {cfg.t1_drawdown_pct}% 抄底线，SGOV 维持 {shield_actual_pct}% 吃息待命。"
             )
 
     recommended_deploy_usd = _ZERO
     deployment_lines: list[DCARoutingLine] = []
     if regime in {ShieldRegime.DEPLOY_T1, ShieldRegime.DEPLOY_T2, ShieldRegime.DEPLOY_T3}:
-        if deployable_usd <= _ZERO:
+        assert tier_target_pct is not None
+        deploy_pct = max(_ZERO, shield_actual_pct - tier_target_pct)
+        if deploy_pct <= _ZERO or nlv <= _ZERO:
             notes.append(
-                f"虽触发 {regime.value}，但 SGOV 已处于 {op_floor_pct}% 运营底线，"
-                "可部署弹药为 $0，拒绝击穿底线。"
+                f"当前 SGOV 水位 ({shield_actual_pct}%) 已达或低于 {regime.value} "
+                f"目标水位 ({tier_target_pct}%)，本档已执行完毕，无需重复释放。"
             )
         else:
-            recommended_deploy_usd = _q2(deployable_usd * (deploy_frac / _HUNDRED))
+            recommended_deploy_usd = _q2(nlv * (deploy_pct / _HUNDRED))
             allocs = _route_amount_to_core_etfs(
                 recommended_deploy_usd,
                 sleeves=sleeves,
@@ -273,24 +290,28 @@ def evaluate_shield_deployment(
                 allocs, sleeves=sleeves, actual_pct=actual_pct
             )
             notes.append(
-                f"严格保留 {op_floor_pct}% 现金操作底线；仅路由至欠配核心 ETF，禁止买入卫星个股。"
+                f"目标水位锚定：将 SGOV 由 {shield_actual_pct}% 降至 {tier_target_pct}%"
+                f"（严守 {op_floor_pct}% 底线）；仅路由至欠配核心 ETF，禁止买入卫星个股。"
             )
 
-    if regime == ShieldRegime.DEPLOY_T3:
-        headline = (
-            f"🔴 T3 深度危机档触发（{benchmark.benchmark_symbol} 52W 回撤 {dd}%）："
-            f"建议释放 {deploy_frac}% 可用 SGOV（${recommended_deploy_usd}）加仓核心 ETF"
+    if regime in {ShieldRegime.DEPLOY_T1, ShieldRegime.DEPLOY_T2, ShieldRegime.DEPLOY_T3}:
+        assert tier_target_pct is not None
+        tier_icon = (
+            "🔴 T3 深度危机档"
+            if regime == ShieldRegime.DEPLOY_T3
+            else ("🟠 T2 回撤档" if regime == ShieldRegime.DEPLOY_T2 else "🟡 T1 阶梯抄底档")
         )
-    elif regime == ShieldRegime.DEPLOY_T2:
-        headline = (
-            f"🟠 T2 回撤档触发（{benchmark.benchmark_symbol} 52W 回撤 {dd}%）："
-            f"建议释放 {deploy_frac}% 可用 SGOV（${recommended_deploy_usd}）加仓核心 ETF"
-        )
-    elif regime == ShieldRegime.DEPLOY_T1:
-        headline = (
-            f"🟡 T1 阶梯抄底触发（{benchmark.benchmark_symbol} 52W 回撤 {dd}%）："
-            f"建议释放 {deploy_frac}% 可用 SGOV（${recommended_deploy_usd}）加仓核心 ETF"
-        )
+        if recommended_deploy_usd > _ZERO:
+            headline = (
+                f"{tier_icon}触发（{benchmark.benchmark_symbol} 距 ATH 回撤 {dd}%）："
+                f"建议将 SGOV 降至 {tier_target_pct}%"
+                f"（释放 ${recommended_deploy_usd} 加仓核心 ETF）"
+            )
+        else:
+            headline = (
+                f"{tier_icon}已达标待命（{benchmark.benchmark_symbol} 距 ATH 回撤 {dd}%）："
+                f"SGOV {shield_actual_pct}% ≤ 目标水位 {tier_target_pct}%，本档无需重复开火"
+            )
     elif regime == ShieldRegime.REFILL_SHIELD:
         headline = (
             f"🛡️ 回补安全垫模式（当前 {shield_actual_pct}% / 目标 {shield_target_pct}%）："
@@ -298,13 +319,13 @@ def evaluate_shield_deployment(
         )
     elif regime == ShieldRegime.RECOVERY_HOLD:
         headline = (
-            f"⏳ 震荡修复观望（{benchmark.benchmark_symbol} 52W 回撤 {dd}%）："
+            f"⏳ 震荡修复观望（{benchmark.benchmark_symbol} 距 ATH 回撤 {dd}%）："
             "暂缓回补 SGOV，月度定投继续买入核心 ETF"
         )
     else:
         headline = (
             f"🟢 常态持盾（SGOV {shield_actual_pct}% / 目标 {shield_target_pct}%，"
-            f"{benchmark.benchmark_symbol} 52W 回撤 {_fmt_opt(dd, '%')}）"
+            f"{benchmark.benchmark_symbol} 距 ATH 回撤 {_fmt_opt(dd, '%')}）"
         )
 
     return ShieldDeploymentPlan(
@@ -317,8 +338,10 @@ def evaluate_shield_deployment(
         operational_floor_pct=op_floor_pct,
         shield_value_usd=shield_value_usd,
         deployable_shield_usd=deployable_usd,
+        target_shield_after_deploy_pct=tier_target_pct,
         recommended_deploy_usd=recommended_deploy_usd,
-        deploy_fraction_pct=deploy_frac,
+        credit_risk_warning=credit_risk_warning,
+        credit_risk_message=credit_risk_message,
         refill_gate_open=refill_gate_open,
         refill_paused=refill_paused,
         triggered_conditions=triggered,
@@ -496,39 +519,54 @@ def _fmt_opt(val: Decimal | None, suffix: str = "") -> str:
 
 
 def format_shield_markdown(shield_plan: ShieldDeploymentPlan) -> str:
-    """Render minimalist 52W drawdown SGOV shield status as markdown."""
+    """Render ATH drawdown SGOV shield status with target-cap levels and HY OAS soft brake."""
     b = shield_plan.benchmark
+    hy_oas_str = (
+        f"`{b.hy_oas_pct}%`" + (f" ({b.hy_oas_date})" if b.hy_oas_date else "")
+        if b.hy_oas_pct is not None
+        else "`N/A`"
+    )
     lines: list[str] = [
-        f"### SGOV 安全垫 52W 回撤阶梯看板（状态: `{shield_plan.regime.value}`）",
+        f"### SGOV 安全垫历史高点回撤阶梯看板（状态: `{shield_plan.regime.value}`）",
         f"> **{shield_plan.headline}**",
         "",
         (
             f"- **基准 `{b.benchmark_symbol}`**: 现价 `{_fmt_opt(b.current_price)}` / "
-            f"52W 高点 `{_fmt_opt(b.high_52w)}` / "
-            f"**52W 回撤 `{_fmt_opt(b.drawdown_52w_pct, '%')}`**"
+            f"历史高点 ATH `{_fmt_opt(b.ath_price)}` / "
+            f"**距 ATH 回撤 `{_fmt_opt(b.drawdown_ath_pct, '%')}`** / "
+            f"信用利差 HY OAS {hy_oas_str}"
         ),
         (
             f"- **安全垫现状**: 当前 `{shield_plan.shield_actual_pct}%` "
-            f"(${shield_plan.shield_value_usd}) / 目标 `{shield_plan.shield_target_pct}%` / "
+            f"(${shield_plan.shield_value_usd}) / 常态目标 `{shield_plan.shield_target_pct}%` / "
             f"运营底线 `{shield_plan.operational_floor_pct}%` / "
             f"可用弹药 `${shield_plan.deployable_shield_usd}`"
         ),
         (
-            "- **阶梯释放规则**: `-15%` 释放 33% ｜ `-20%` 释放 66% ｜ "
-            "`-25%` 释放 100%（保留 >= 0.5% 底线）"
+            "- **目标水位锚定规则**: 距 ATH `-15%` → SGOV 目标 `3.5%` ｜ "
+            "`-20%` → `2.0%` ｜ `-25%` → `0.5%`（打完即止，震荡不重复开火；"
+            "HY OAS ≥ `6.5%` 亮黄灯提示人工复核信用风险）"
         ),
     ]
+
+    if shield_plan.credit_risk_warning and shield_plan.credit_risk_message:
+        lines.append(f"- {shield_plan.credit_risk_message}")
 
     if shield_plan.triggered_conditions:
         lines.append("- **已触发条件**: " + "; ".join(shield_plan.triggered_conditions))
 
     if shield_plan.is_actionable_deployment and shield_plan.deployment_lines:
+        target_txt = (
+            f"目标水位 {shield_plan.target_shield_after_deploy_pct}%"
+            if shield_plan.target_shield_after_deploy_pct is not None
+            else "目标水位"
+        )
         lines.extend(
             [
                 "",
                 (
                     f"**建议从 SGOV 切出部署金额: `${shield_plan.recommended_deploy_usd}` "
-                    f"({shield_plan.deploy_fraction_pct}% 可用安全垫 | `RECOMMEND_ONLY`)**"
+                    f"({target_txt} | `RECOMMEND_ONLY`)**"
                 ),
                 "| 核心 ETF | 目标权重 | 当前权重 | 欠配缺口 | 建议加仓 |",
                 "| :--- | ---: | ---: | ---: | ---: |",

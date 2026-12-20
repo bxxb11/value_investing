@@ -94,15 +94,15 @@ class YFinanceMarketDataProvider:
         return sectors
 
 
-def fetch_benchmark_52w_drawdown(
+def fetch_benchmark_ath_drawdown(
     symbol: str = "VOO",
 ) -> tuple[Decimal | None, Decimal | None, Decimal | None]:
-    """Fetch (current_price, high_52w, drawdown_52w_pct) for a benchmark ETF via yfinance."""
+    """Fetch (current, ath, drawdown_ath_pct) via yfinance adjusted close (period='max')."""
     import yfinance as yf
 
     yf_symbol = symbol.strip().upper().replace(".", "-")
     try:
-        hist = yf.Ticker(yf_symbol).history(period="1y")
+        hist = yf.Ticker(yf_symbol).history(period="max")
     except Exception:
         return None, None, None
     if hist is None or hist.empty or "Close" not in hist:
@@ -114,10 +114,60 @@ def fetch_benchmark_52w_drawdown(
     if not valid:
         return None, None, None
     current = valid[-1]
-    high_52w = max(valid)
-    drawdown_pct = ((current / high_52w) - 1.0) * 100.0
+    ath = max(valid)
+    drawdown_pct = ((current / ath) - 1.0) * 100.0
     return (
         Decimal(str(round(current, 4))),
-        Decimal(str(round(high_52w, 4))),
+        Decimal(str(round(ath, 4))),
         Decimal(str(round(drawdown_pct, 2))),
     )
+
+
+# Backwards-compatible alias
+fetch_benchmark_52w_drawdown = fetch_benchmark_ath_drawdown
+
+
+def fetch_fred_hy_oas(
+    *,
+    series_id: str = "BAMLH0A0HYM2",
+    timeout_sec: float = 10.0,
+) -> tuple[Decimal | None, str | None]:
+    """Fetch latest US High Yield OAS (%) from FRED public CSV (no API key required).
+
+    Returns ``(hy_oas_pct, observation_date)`` or ``(None, None)`` on network/parse error.
+    """
+    import csv
+    import io
+    import urllib.request
+
+    url = f"https://fred.stlouisfed.org/graph/fredgraph.csv?id={series_id}"
+    req = urllib.request.Request(
+        url,
+        headers={"User-Agent": "personal-investment-agent/1.6 (read-only)"},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout_sec) as resp:  # noqa: S310
+            raw = resp.read().decode("utf-8", errors="replace")
+    except Exception:
+        return None, None
+
+    latest_val: Decimal | None = None
+    latest_dt: str | None = None
+    reader = csv.reader(io.StringIO(raw))
+    next(reader, None)  # skip header
+    for row in reader:
+        if len(row) < 2:
+            continue
+        dt_str = row[0].strip()
+        val_str = row[1].strip()
+        if not val_str or val_str == ".":
+            continue
+        try:
+            val = Decimal(val_str)
+        except Exception:
+            continue
+        if val > Decimal("0"):
+            latest_val = val.quantize(Decimal("0.01"))
+            latest_dt = dt_str
+    return latest_val, latest_dt
+
