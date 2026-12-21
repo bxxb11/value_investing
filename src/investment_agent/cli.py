@@ -6,6 +6,7 @@ import argparse
 import json
 import os
 import sys
+from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from decimal import Decimal
 from pathlib import Path
@@ -13,6 +14,11 @@ from typing import Any
 
 import yaml
 
+from investment_agent.briefing.dashboard_sync import (
+    DashboardWebhookConfig,
+    build_dashboard_payload,
+    push_dashboard_to_sheets,
+)
 from investment_agent.briefing.email_sender import EmailConfig, send_briefing_email
 from investment_agent.briefing.generator import generate_daily_briefing
 from investment_agent.config.constitution import (
@@ -64,6 +70,7 @@ from investment_agent.ingestion.snaptrade_client import (
 from investment_agent.ingestion.transfers import detect_internal_transfers
 from investment_agent.knowledge import (
     InvalidationTriggers,
+    KnowledgeContext,
     KnowledgeStore,
     OverrideScope,
     RejectionCategory,
@@ -81,7 +88,12 @@ from investment_agent.models.domain import (
     Position,
 )
 from investment_agent.pdi.engine import evaluate_portfolio_decisions
-from investment_agent.pdi.models import FundamentalsStatus, ThesisRecord, ValuationAnchor
+from investment_agent.pdi.models import (
+    FundamentalsStatus,
+    PDIRunResult,
+    ThesisRecord,
+    ValuationAnchor,
+)
 from investment_agent.portfolio.snapshot import (
     build_portfolio_snapshot,
     is_401k_account,
@@ -92,6 +104,9 @@ from investment_agent.storage.repository import SupabaseConfig
 from investment_agent.storage.supabase_repo import SupabasePortfolioRepository
 from investment_agent.strategy import (
     BenchmarkDrawdownSnapshot,
+    DCARoutingPlan,
+    IndexValuationSnapshot,
+    RebalanceReport,
     check_rebalance_5_25,
     evaluate_shield_deployment,
     format_shield_markdown,
@@ -729,12 +744,30 @@ def _build_benchmark_drawdown(
     )
 
 
-def _cmd_daily_briefing(
+@dataclass
+class _EvaluatedPortfolioContext:
+    constitution: InvestmentConstitution
+    active_brokers: set[str]
+    data_source: str
+    snapshot_id: int | None
+    snapshot: PortfolioSnapshot
+    decision_snapshot: PortfolioSnapshot
+    dca_plan: DCARoutingPlan | None
+    rebalance_report: RebalanceReport | None
+    pdi_result: PDIRunResult
+    history_rows: list[dict[str, Any]]
+    previous_nlv: Decimal | None
+    previous_as_of: datetime | None
+    deferred_decisions: list[DecisionLog]
+    knowledge_context: KnowledgeContext
+    index_valuations: list[IndexValuationSnapshot]
+
+
+def _evaluate_portfolio_context(
     *,
     config_path: Path,
     samples_dir: Path,
     valuations_path: Path | None,
-    dry_run: bool,
     as_of_date: date | None,
     source: str = "auto",
     live_prices: bool | None = None,
@@ -743,7 +776,8 @@ def _cmd_daily_briefing(
     benchmark_snapshot: BenchmarkDrawdownSnapshot | None = None,
     edgar_client: SecEdgarClient | None = None,
     repo: SupabasePortfolioRepository | None = None,
-) -> int:
+    persist_side_effects: bool = False,
+) -> _EvaluatedPortfolioContext | None:
     constitution = load_constitution(config_path)
     active = set(constitution.confirmed_baseline.active_brokers)
     active_repo = repo if repo is not None else _build_supabase_repo()
@@ -767,14 +801,14 @@ def _cmd_daily_briefing(
                     "No valid persisted snapshot found in Supabase for active brokers.",
                     file=sys.stderr,
                 )
-                return 1
+                return None
         elif source == "supabase":
             print(
                 "--source supabase requested, but SUPABASE_URL / SUPABASE_SERVICE_ROLE_KEY "
                 "are not configured.",
                 file=sys.stderr,
             )
-            return 1
+            return None
 
     if snapshot is None:
         fid_pos = samples_dir / "fidelity_positions_sample.csv" if "fidelity" in active else None
@@ -827,7 +861,7 @@ def _cmd_daily_briefing(
             reference_date=ref_date,
             as_of=refresh_ts,
         )
-        if active_repo is not None and fetched_prices:
+        if persist_side_effects and active_repo is not None and fetched_prices:
             active_repo.save_market_prices(fetched_prices)
 
     decision_snapshot, _ = split_401k_from_snapshot(snapshot)
@@ -867,9 +901,15 @@ def _cmd_daily_briefing(
         fundamentals_by_symbol=fundamentals_by_symbol or None,
         overrides=overrides,
     )
-    if active_repo is not None and snapshot_id is not None and pdi_result.recommendations:
+    if (
+        persist_side_effects
+        and active_repo is not None
+        and snapshot_id is not None
+        and pdi_result.recommendations
+    ):
         active_repo.save_recommendations(snapshot_id, pdi_result.recommendations)
 
+    history_rows: list[dict[str, Any]] = []
     previous_nlv: Decimal | None = None
     previous_as_of: datetime | None = None
     deferred_decisions: list[DecisionLog] = []
@@ -878,8 +918,8 @@ def _cmd_daily_briefing(
         import contextlib
 
         with contextlib.suppress(Exception):
-            hist_rows = active_repo.list_snapshot_history(limit=10, passed_only=False)
-            for row in reversed(hist_rows):
+            history_rows = active_repo.list_snapshot_history(limit=365, passed_only=False)
+            for row in reversed(history_rows):
                 row_id = row.get("id")
                 row_as_of_raw = row.get("as_of")
                 if snapshot_id is not None and row_id == snapshot_id:
@@ -918,39 +958,95 @@ def _cmd_daily_briefing(
 
     index_valuations = fetch_core_index_valuations(offline=not use_live_prices)
 
-    briefing = generate_daily_briefing(
-        snapshot,
-        pdi_result,
-        constitution,
+    return _EvaluatedPortfolioContext(
+        constitution=constitution,
+        active_brokers=active,
+        data_source=data_source,
+        snapshot_id=snapshot_id,
+        snapshot=snapshot,
+        decision_snapshot=decision_snapshot,
         dca_plan=dca_plan,
         rebalance_report=rebalance_report,
+        pdi_result=pdi_result,
+        history_rows=history_rows,
         previous_nlv=previous_nlv,
         previous_as_of=previous_as_of,
         deferred_decisions=deferred_decisions,
         knowledge_context=knowledge_context,
-        decision_snapshot=decision_snapshot,
         index_valuations=index_valuations,
     )
 
+
+def _cmd_daily_briefing(
+    *,
+    config_path: Path,
+    samples_dir: Path,
+    valuations_path: Path | None,
+    dry_run: bool,
+    as_of_date: date | None,
+    source: str = "auto",
+    live_prices: bool | None = None,
+    knowledge_dir: Path = Path("knowledge"),
+    market_provider: MarketDataProvider | None = None,
+    benchmark_snapshot: BenchmarkDrawdownSnapshot | None = None,
+    edgar_client: SecEdgarClient | None = None,
+    repo: SupabasePortfolioRepository | None = None,
+    dashboard_url: str | None = None,
+) -> int:
+    ctx = _evaluate_portfolio_context(
+        config_path=config_path,
+        samples_dir=samples_dir,
+        valuations_path=valuations_path,
+        as_of_date=as_of_date,
+        source=source,
+        live_prices=live_prices,
+        knowledge_dir=knowledge_dir,
+        market_provider=market_provider,
+        benchmark_snapshot=benchmark_snapshot,
+        edgar_client=edgar_client,
+        repo=repo,
+        persist_side_effects=True,
+    )
+    if ctx is None:
+        return 1
+
+    effective_dashboard_url = (
+        dashboard_url if dashboard_url is not None else os.environ.get("DASHBOARD_URL")
+    )
+    briefing = generate_daily_briefing(
+        ctx.snapshot,
+        ctx.pdi_result,
+        ctx.constitution,
+        dca_plan=ctx.dca_plan,
+        rebalance_report=ctx.rebalance_report,
+        previous_nlv=ctx.previous_nlv,
+        previous_as_of=ctx.previous_as_of,
+        deferred_decisions=ctx.deferred_decisions,
+        knowledge_context=ctx.knowledge_context,
+        decision_snapshot=ctx.decision_snapshot,
+        index_valuations=ctx.index_valuations,
+        dashboard_url=effective_dashboard_url,
+    )
+
     email_sent = send_briefing_email(briefing, EmailConfig.from_env(), dry_run=dry_run)
-    shield_plan = dca_plan.shield_plan if dca_plan is not None else None
+    shield_plan = ctx.dca_plan.shield_plan if ctx.dca_plan is not None else None
     print(
         json.dumps(
             {
-                "data_source": data_source,
-                "active_brokers": sorted(active),
-                "broker_basis_dates": snapshot.broker_basis_dates,
-                "net_liquidation_value": str(snapshot.net_liquidation_value),
-                "dq_status": snapshot.dq_report.status.value,
+                "data_source": ctx.data_source,
+                "active_brokers": sorted(ctx.active_brokers),
+                "broker_basis_dates": ctx.snapshot.broker_basis_dates,
+                "net_liquidation_value": str(ctx.snapshot.net_liquidation_value),
+                "dq_status": ctx.snapshot.dq_report.status.value,
                 "is_no_action": briefing.is_no_action,
                 "subject": briefing.subject,
                 "email_sent": email_sent,
                 "dca_routing": (
                     [
                         {"symbol": ln.symbol, "allocated_usd": str(ln.allocated_usd)}
-                        for ln in dca_plan.lines
+                        for ln in ctx.dca_plan.lines
                     ]
-                    if dca_plan is not None
+                    if ctx.dca_plan is not None
                     else []
                 ),
                 "shield": (
@@ -983,9 +1079,11 @@ def _cmd_daily_briefing(
                     else None
                 ),
                 "rebalance_needed": (
-                    rebalance_report.needs_rebalance if rebalance_report is not None else False
+                    ctx.rebalance_report.needs_rebalance
+                    if ctx.rebalance_report is not None
+                    else False
                 ),
-                "p1_alerts": [a.model_dump(mode="json") for a in pdi_result.p1_alerts],
+                "p1_alerts": [a.model_dump(mode="json") for a in ctx.pdi_result.p1_alerts],
                 "recommendations": [
                     {
                         "symbol": r.symbol,
@@ -1002,18 +1100,100 @@ def _cmd_daily_briefing(
                         "weight_pct": str(r.portfolio_weight_pct),
                         "conflict_note": r.conflict_resolution_note,
                     }
-                    for r in pdi_result.recommendations
+                    for r in ctx.pdi_result.recommendations
                 ],
-                "review_triggers": [t.message for t in knowledge_context.review_triggers],
+                "review_triggers": [t.message for t in ctx.knowledge_context.review_triggers],
                 "active_overrides": [
                     {
                         "override_id": ov.override_id,
                         "symbol": ov.symbol,
                         "days_remaining": ov.days_remaining,
                     }
-                    for ov in knowledge_context.active_overrides
+                    for ov in ctx.knowledge_context.active_overrides
                 ],
-                "ips_warnings": pdi_result.ips_warnings,
+                "ips_warnings": ctx.pdi_result.ips_warnings,
+            },
+            indent=2,
+        )
+    )
+    return 0
+
+
+def _cmd_sync_dashboard(
+    *,
+    config_path: Path,
+    samples_dir: Path,
+    valuations_path: Path | None,
+    dry_run: bool,
+    as_of_date: date | None,
+    source: str = "auto",
+    live_prices: bool | None = None,
+    knowledge_dir: Path = Path("knowledge"),
+    output_json: Path | None = None,
+    market_provider: MarketDataProvider | None = None,
+    benchmark_snapshot: BenchmarkDrawdownSnapshot | None = None,
+    edgar_client: SecEdgarClient | None = None,
+    repo: SupabasePortfolioRepository | None = None,
+) -> int:
+    ctx = _evaluate_portfolio_context(
+        config_path=config_path,
+        samples_dir=samples_dir,
+        valuations_path=valuations_path,
+        as_of_date=as_of_date,
+        source=source,
+        live_prices=live_prices,
+        knowledge_dir=knowledge_dir,
+        market_provider=market_provider,
+        benchmark_snapshot=benchmark_snapshot,
+        edgar_client=edgar_client,
+        repo=repo,
+        persist_side_effects=False,
+    )
+    if ctx is None:
+        return 1
+
+    payload = build_dashboard_payload(
+        ctx.snapshot,
+        ctx.pdi_result,
+        ctx.constitution,
+        dca_plan=ctx.dca_plan,
+        rebalance_report=ctx.rebalance_report,
+        previous_nlv=ctx.previous_nlv,
+        previous_as_of=ctx.previous_as_of,
+        history_rows=ctx.history_rows,
+        knowledge_context=ctx.knowledge_context,
+        decision_snapshot=ctx.decision_snapshot,
+        index_valuations=ctx.index_valuations,
+    )
+
+    if output_json is not None:
+        output_json.parent.mkdir(parents=True, exist_ok=True)
+        output_json.write_text(payload.model_dump_json(indent=2), encoding="utf-8")
+
+    push_result = push_dashboard_to_sheets(
+        payload,
+        DashboardWebhookConfig.from_env(),
+        dry_run=dry_run,
+    )
+
+    overview_map = {row[0]: row[1] for row in payload.overview[1:] if len(row) >= 2}
+    print(
+        json.dumps(
+            {
+                "data_source": ctx.data_source,
+                "as_of_date": payload.as_of_date,
+                "status_level": overview_map.get("status_level"),
+                "dq_status": overview_map.get("dq_status"),
+                "total_nlv_usd": overview_map.get("total_nlv_usd"),
+                "tradable_nlv_usd": overview_map.get("tradable_nlv_usd"),
+                "overview_rows": len(payload.overview) - 1,
+                "history_rows": len(payload.history_nlv_rows),
+                "account_rows": len(payload.accounts) - 1,
+                "holding_rows": len(payload.holdings) - 1,
+                "strategy_blocks": {k: len(v) - 1 for k, v in payload.strategy_blocks.items()},
+                "output_json": str(output_json) if output_json is not None else None,
+                "webhook_pushed": push_result.get("pushed", False),
+                "dry_run": push_result.get("dry_run", dry_run),
             },
             indent=2,
         )
@@ -1352,6 +1532,42 @@ def build_parser() -> argparse.ArgumentParser:
         action=argparse.BooleanOptionalAction,
         default=None,
         help="Append deduplicated recommendations to knowledge/ledger/recommendations.jsonl.",
+    )
+
+    dash_parser = subparsers.add_parser(
+        "sync-dashboard",
+        help="Build structured portfolio tables and push to private Google Sheets Webhook",
+    )
+    dash_parser.add_argument(
+        "--config",
+        type=Path,
+        default=Path("config/investment_constitution.yaml"),
+    )
+    dash_parser.add_argument("--samples-dir", type=Path, default=Path("data/samples"))
+    dash_parser.add_argument("--valuations", type=Path, default=None)
+    dash_parser.add_argument(
+        "--source",
+        choices=["auto", "csv", "supabase"],
+        default="auto",
+    )
+    dash_parser.add_argument(
+        "--live-prices",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+    )
+    dash_parser.add_argument("--dry-run", action="store_true")
+    dash_parser.add_argument("--as-of", type=date.fromisoformat, default=None)
+    dash_parser.add_argument(
+        "--knowledge-dir",
+        type=Path,
+        default=Path("knowledge"),
+        help="Path to lean Compound Knowledge directory.",
+    )
+    dash_parser.add_argument(
+        "--output-json",
+        type=Path,
+        default=None,
+        help="Optional local path to write the generated DashboardPayload JSON.",
     )
 
     chal_parser = subparsers.add_parser(
@@ -1774,6 +1990,18 @@ def main(argv: list[str] | None = None) -> int:
             source=args.source,
             live_prices=args.live_prices,
             knowledge_dir=args.knowledge_dir,
+        )
+    if args.command == "sync-dashboard":
+        return _cmd_sync_dashboard(
+            config_path=args.config,
+            samples_dir=args.samples_dir,
+            valuations_path=args.valuations,
+            dry_run=args.dry_run,
+            as_of_date=args.as_of,
+            source=args.source,
+            live_prices=args.live_prices,
+            knowledge_dir=args.knowledge_dir,
+            output_json=args.output_json,
         )
     if args.command == "pre-trade-challenge":
         return _cmd_pre_trade_challenge(

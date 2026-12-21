@@ -12,8 +12,9 @@ Reference: [Personal Investment Agent — PRD v1.6.1](https://docs.google.com/do
 2. **AI Cognitive Research Layer (`skill/` + `knowledge/dossiers/`)**
    - `skill/SKILL.md` (v1.2.1) handles business tear-label classification (`SINGLE_ENGINE` / `DUAL_ENGINE` / `MULTI_ENGINE_CONGLOMERATE` / `LOSS_MAKING_FALLBACK`), cyclicality, dynamic window locking, `percentile_confidence` decoupling, absolute/cyclical guardrails, TTM OCF/FCF checkup, and Feynman Check.
    - Writes structured YAML Frontmatter into `knowledge/dossiers/<TICKER>.md` as a read-only contract consumed by the Python deterministic layer; never overrides P0/P1 or SEC Form 12b-25 circuit breakers.
-3. **Scheduled Automation & Email Briefing (`.github/workflows/`)**
-   - GitHub Actions runs CI (`ruff` + `pytest`) and sends the read-only HTML briefing email via `.github/workflows/daily_briefing.yml` (Tue / Thu / Sun at 06:00 PT, `--no-record-ledger`).
+3. **Scheduled Automation, Email Briefing & Google Sheets Dashboard (`.github/workflows/`)**
+   - GitHub Actions runs CI (`ruff` + `pytest`), sends the read-only HTML briefing email via `.github/workflows/daily_briefing.yml` (Tue / Thu / Sun at 06:00 PT, optional `DASHBOARD_URL` CTA button), and pushes daily post-close mark-to-market tables to a private Google Sheet via `.github/workflows/daily_dashboard.yml` (Mon–Fri 21:45 UTC) + secret-authenticated Apps Script Webhook (`scripts/google_apps_script_dashboard.gs`).
+   - `sync-dashboard` stays strictly read-only against Supabase snapshots; daily history accumulates via date-keyed upsert in the Sheet's `History_NLV` tab.
    - All dossier and override changes are edited directly in Markdown/YAML and committed to Git.
 
 ## Lean Compound Knowledge & Safeguards (PRD v1.6.1)

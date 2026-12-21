@@ -31,7 +31,8 @@ A deterministic, recommend-only personal investment decision and portfolio manag
 - **Goal Tracker, Lean Compound Knowledge & Scheduled Briefing**:
   - 15-year `$2M` monthly-compounding projection & 3-lever sensitivity (`simulate-goal`).
   - Minimalist Git-backed `knowledge/` store: `dossiers/<TICKER>.md` (extended Frontmatter contract) + `overrides.yaml` (`TTL <= 180d`, never suppresses P0 or `CIRCUIT_BREAKER_HOLD`) + `industries/`.
-  - Automated read-only HTML email briefing via `.github/workflows/daily_briefing.yml` (Tue / Thu / Sun at 06:00 PT) with prominent P1 banners, 30-day observation mode, and per-account holdings breakdown.
+  - Automated read-only HTML email briefing via `.github/workflows/daily_briefing.yml` (Tue / Thu / Sun at 06:00 PT) with prominent P1 banners, 30-day observation mode, optional `DASHBOARD_URL` link, and per-account holdings breakdown.
+  - Zero-maintenance, mobile-first private **Google Sheets Dashboard** via `.github/workflows/daily_dashboard.yml` (Mon–Fri post-close) + Apps Script Webhook (`scripts/google_apps_script_dashboard.gs`, see [docs/google_sheets_dashboard_setup.md](docs/google_sheets_dashboard_setup.md)).
   - Known system boundaries are tracked in [`docs/known_limitations.md`](docs/known_limitations.md).
 
 ## Quickstart
@@ -44,6 +45,7 @@ uv run python -m investment_agent simulate-goal
 uv run python -m investment_agent macro-shield
 uv run python -m investment_agent route-dca
 uv run python -m investment_agent daily-briefing --dry-run
+uv run python -m investment_agent sync-dashboard --source csv --dry-run
 uv run python -m investment_agent knowledge-status
 uv run python -m investment_agent sync-robinhood --help
 uv run ruff check src tests

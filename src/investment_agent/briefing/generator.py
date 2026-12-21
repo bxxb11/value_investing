@@ -1096,6 +1096,28 @@ def _render_knowledge_notes_html(
     )
 
 
+def _sanitize_dashboard_url(dashboard_url: str | None) -> str | None:
+    if not dashboard_url:
+        return None
+    cleaned = dashboard_url.strip()
+    if cleaned.startswith(("https://", "http://")):
+        return cleaned
+    return None
+
+
+def _render_dashboard_cta_html(dashboard_url: str | None) -> str:
+    safe_url = _sanitize_dashboard_url(dashboard_url)
+    if safe_url is None:
+        return ""
+    return (
+        '<div style="margin-top:10px;text-align:center;">'
+        f'<a href="{escape(safe_url, quote=True)}" target="_blank" rel="noopener noreferrer" '
+        'style="display:inline-block;background:#2563EB;color:#FFFFFF;text-decoration:none;'
+        'font-size:12px;font-weight:700;padding:8px 16px;border-radius:8px;">'
+        '📊 打开实时 Google Sheets 看板 →</a></div>'
+    )
+
+
 def generate_daily_briefing(
     snapshot: PortfolioSnapshot,
     pdi_result: PDIRunResult,
@@ -1110,8 +1132,11 @@ def generate_daily_briefing(
     knowledge_context: KnowledgeContext | None = None,
     decision_snapshot: PortfolioSnapshot | None = None,
     index_valuations: list[IndexValuationSnapshot] | None = None,
+    dashboard_url: str | None = None,
 ) -> BriefingDocument:
     """Render a 30-second Chinese executive daily briefing with smart 3-tier escalation."""
+    safe_dashboard_url = _sanitize_dashboard_url(dashboard_url)
+    dashboard_cta_html = _render_dashboard_cta_html(safe_dashboard_url)
     auto_decision_snap, k401_nlv = split_401k_from_snapshot(snapshot)
     effective_decision_snapshot = (
         decision_snapshot if decision_snapshot is not None else auto_decision_snap
@@ -1136,12 +1161,13 @@ def generate_daily_briefing(
     if pdi_result.blocked_by_dq:
         subject = f"🛑 [P0 阻断] 投资晨报 ({date_label}) · 数据质量拦截"
         reasons = "\n".join(f"- {r}" for r in pdi_result.dq_block_reasons)
+        text_cta = f"\n\n实时看板：{safe_dashboard_url}" if safe_dashboard_url else ""
         text_body = (
             f"Personal Investment Agent — 每日晨报 ({date_label})\n"
             f"Active Brokers: {active_brokers} | Basis Dates: {basis_str}\n\n"
             "P0 DATA QUALITY GATE BLOCKED FORMAL RECOMMENDATIONS:\n"
             f"{reasons}\n\n"
-            "请先重新同步券商持仓或刷新行情后再做操作决策。"
+            f"请先重新同步券商持仓或刷新行情后再做操作决策。{text_cta}"
         )
         html_reasons = "".join(
             f'<li style="margin:4px 0;">{escape(r)}</li>' for r in pdi_result.dq_block_reasons
@@ -1158,6 +1184,7 @@ def generate_daily_briefing(
             f'活跃券商：{escape(active_brokers)} | 基准日：{escape(basis_str)}</p>'
             f'<ul style="margin:0;padding-left:18px;font-size:13px;color:#7F1D1D;">'
             f'{html_reasons}</ul>'
+            f'{dashboard_cta_html}'
             '</div></div>'
         )
         return BriefingDocument(
@@ -1337,6 +1364,7 @@ def generate_daily_briefing(
         f'P0 数据质量：<strong>{escape(snapshot.dq_report.status.value.upper())}</strong> | '
         f'活跃券商：{escape(active_brokers)} | 基准日：{escape(basis_str or "N/A")}</div>'
         f'{staleness_html}'
+        f'{dashboard_cta_html}'
         '</div>'
     )
 
@@ -1489,6 +1517,8 @@ def generate_daily_briefing(
 
     text_lines.append("")
     text_lines.append(f"纪律提醒：{discipline_note}")
+    if safe_dashboard_url:
+        text_lines.append(f"实时看板：{safe_dashboard_url}")
 
     strategy_block = (
         f"\n\n{format_strategy_markdown(dca_plan, rebalance_report, shield_plan=effective_shield)}"

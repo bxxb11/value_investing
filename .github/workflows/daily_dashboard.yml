@@ -1,0 +1,40 @@
+name: Daily Google Sheets Dashboard
+
+on:
+  schedule:
+    # Mon-Fri 21:45 UTC (13:45 PST / 14:45 PDT, after US close and 13:30 local Robinhood sync)
+    - cron: "45 21 * * 1-5"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Build payload without pushing to Google Sheets Webhook"
+        required: false
+        default: "false"
+        type: string
+
+jobs:
+  sync-dashboard:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+
+      - name: Sync dependencies
+        run: uv sync
+
+      - name: Sync Google Sheets dashboard
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+          GSHEETS_WEBHOOK_URL: ${{ secrets.GSHEETS_WEBHOOK_URL }}
+          GSHEETS_WEBHOOK_SECRET: ${{ secrets.GSHEETS_WEBHOOK_SECRET }}
+        run: |
+          if [ "${{ github.event.inputs.dry_run }}" != "true" ] && [ -n "$GSHEETS_WEBHOOK_URL" ] && [ -n "$GSHEETS_WEBHOOK_SECRET" ]; then
+            uv run python -m investment_agent sync-dashboard --source auto
+          else
+            echo "Running sync-dashboard in --dry-run mode (missing webhook secrets or dry_run=true)."
+            uv run python -m investment_agent sync-dashboard --source auto --dry-run
+          fi
