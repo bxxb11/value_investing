@@ -540,6 +540,10 @@ function ovLookup_(key) {
   return 'IFERROR(VLOOKUP("' + key + '",Overview!$A:$B,2,FALSE),"")';
 }
 
+function ovLookupNum_(key, fallback) {
+  return 'IFERROR(VLOOKUP("' + key + '",Overview!$A:$B,2,FALSE),' + fallback + ")";
+}
+
 function buildGoalSimulatorTab_(ss) {
   var sheet = getOrCreateSheet_(ss, TAB_NAMES.GOAL);
   var existingCharts = sheet.getCharts();
@@ -547,6 +551,7 @@ function buildGoalSimulatorTab_(ss) {
     sheet.removeChart(existingCharts[i]);
   }
   sheet.clear();
+  sheet.clearConditionalFormatRules();
   ensureSheetSize_(sheet, 56, 8);
   sheet.setHiddenGridlines(true);
 
@@ -578,10 +583,10 @@ function buildGoalSimulatorTab_(ss) {
     .setFontColor(THEME.TEXT);
 
   var inputs = [
-    ["初始本金 (USD)", "=" + ovLookup_("total_nlv_usd"), "默认联动最新总净值"],
+    ["初始本金 (USD)", "=" + ovLookupNum_("total_nlv_usd", 110000), "默认联动最新总净值"],
     ["目标金额 (USD)", 2000000, "默认 $2M 退休目标"],
     ["投资年限 (年)", 15, "可改为 10 / 15 / 18 / 20"],
-    ["月定投金额 (USD)", "=" + ovLookup_("dca_budget_usd"), "默认联动宪法 DCA 预算"],
+    ["月定投金额 (USD)", "=" + ovLookupNum_("dca_budget_usd", 1300), "默认联动宪法 DCA 预算"],
     ["月投年递增率", 0.08, "如 8% 表示每年随收入加投"],
     ["基准预期年化", 0.075, "月度复利 APR/12，税前名义"],
   ];
@@ -704,7 +709,6 @@ function buildGoalSimulatorTab_(ss) {
 }
 
 function addStyledKpiCard_(sheet, startRow, startCol, title, valueFormula, numFmt, subFormula) {
-  var endCol = startCol + 2;
   var titleRange = sheet.getRange(startRow, startCol, 1, 3);
   var valRange = sheet.getRange(startRow + 1, startCol, 1, 3);
   var subRange = sheet.getRange(startRow + 2, startCol, 1, 3);
@@ -750,6 +754,7 @@ function buildMobileDashboardTab_(ss) {
     sheet.removeChart(existingCharts[i]);
   }
   sheet.clear();
+  sheet.clearConditionalFormatRules();
   ensureSheetSize_(sheet, 108, 6);
   sheet.setHiddenGridlines(true);
 
@@ -792,6 +797,13 @@ function buildMobileDashboardTab_(ss) {
     .setVerticalAlignment("middle");
   sheet.setRowHeight(2, 20);
   sheet.setRowHeight(3, 8);
+
+  // Hidden same-sheet mirror cell so conditional formatting never references another sheet
+  sheet
+    .getRange("A3")
+    .setFormula("=" + ovLookup_("status_level"))
+    .setFontColor(THEME.BG)
+    .setFontSize(6);
 
   // Row 4-5: Status banner (colored dynamically via conditional formatting)
   sheet
@@ -927,7 +939,7 @@ function buildMobileDashboardTab_(ss) {
         ovLookup_("review_trigger_count") +
         '&"  ·  再平衡: "&IF(' +
         ovLookup_("rebalance_needed") +
-        ',"需检查","正常")'
+        '=TRUE,"需检查","正常")'
     )
     .setBackground(THEME.CARD_BG)
     .setFontColor(THEME.TEXT)
@@ -959,35 +971,35 @@ function buildMobileDashboardTab_(ss) {
     .getRange("A19:F20")
     .setBorder(true, true, true, true, false, false, THEME.BORDER, SpreadsheetApp.BorderStyle.SOLID);
 
-  // Conditional formatting on status banner A4:F5
+  // Conditional formatting on status banner A4:F5 (uses same-sheet mirror cell $A$3)
   var bannerRange = sheet.getRange("A4:F5");
   var statusRules = [
     SpreadsheetApp.newConditionalFormatRule()
-      .whenFormulaSatisfied('=VLOOKUP("status_level",Overview!$A:$B,2,FALSE)="NORMAL"')
+      .whenFormulaSatisfied('=$A$3="NORMAL"')
       .setBackground(THEME.GREEN_BG)
       .setFontColor(THEME.GREEN_FG)
       .setRanges([bannerRange])
       .build(),
     SpreadsheetApp.newConditionalFormatRule()
-      .whenFormulaSatisfied('=VLOOKUP("status_level",Overview!$A:$B,2,FALSE)="ATTENTION"')
+      .whenFormulaSatisfied('=$A$3="ATTENTION"')
       .setBackground(THEME.AMBER_BG)
       .setFontColor(THEME.AMBER_FG)
       .setRanges([bannerRange])
       .build(),
     SpreadsheetApp.newConditionalFormatRule()
-      .whenFormulaSatisfied('=VLOOKUP("status_level",Overview!$A:$B,2,FALSE)="SHIELD_DEPLOY"')
+      .whenFormulaSatisfied('=$A$3="SHIELD_DEPLOY"')
       .setBackground(THEME.RED_BG)
       .setFontColor(THEME.RED_FG)
       .setRanges([bannerRange])
       .build(),
     SpreadsheetApp.newConditionalFormatRule()
-      .whenFormulaSatisfied('=VLOOKUP("status_level",Overview!$A:$B,2,FALSE)="P0_BLOCKED"')
+      .whenFormulaSatisfied('=$A$3="P0_BLOCKED"')
       .setBackground(THEME.RED_BG)
       .setFontColor(THEME.RED_FG)
       .setRanges([bannerRange])
       .build(),
     SpreadsheetApp.newConditionalFormatRule()
-      .whenFormulaSatisfied('=VLOOKUP("status_level",Overview!$A:$B,2,FALSE)="OBSERVATION"')
+      .whenFormulaSatisfied('=$A$3="OBSERVATION"')
       .setBackground(THEME.GRAY_BG)
       .setFontColor(THEME.GRAY_FG)
       .setRanges([bannerRange])
@@ -999,6 +1011,9 @@ function buildMobileDashboardTab_(ss) {
   var histSheet = getOrCreateSheet_(ss, TAB_NAMES.HISTORY);
   var stratSheet = getOrCreateSheet_(ss, TAB_NAMES.STRATEGY);
   var acctSheet = getOrCreateSheet_(ss, TAB_NAMES.ACCOUNTS);
+  ensureSheetSize_(histSheet, 500, HISTORY_HEADER.length);
+  ensureSheetSize_(stratSheet, 60, 10);
+  ensureSheetSize_(acctSheet, 30, 10);
   var chartW = 592;
   var chartH = 265;
 
