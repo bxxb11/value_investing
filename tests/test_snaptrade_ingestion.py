@@ -522,3 +522,76 @@ def test_401k_excluded_from_decisions_and_pnl_shown_in_briefing() -> None:
     assert "+$10,000.00" in html
     assert "+25.0%" in html
 
+
+def test_fetch_sync_market_prices_skips_401k_and_carries_forward_nav() -> None:
+    from investment_agent.cli import _fetch_sync_market_prices
+
+    as_of = datetime(2026, 12, 22, 16, 0, tzinfo=UTC)
+    rh_acct = Account(
+        account_id="robinhood_735768715",
+        broker=Broker.ROBINHOOD,
+        account_name="Robinhood Individual",
+        account_type=AccountType.TAXABLE,
+    )
+    k401_acct = Account(
+        account_id="fidelity_6666",
+        broker=Broker.FIDELITY,
+        account_name="META PLATFORMS, INC. 401(K) PLAN",
+        account_type=AccountType.TRADITIONAL_IRA,
+    )
+    voo_pos = Position(
+        account_id="robinhood_735768715",
+        broker=Broker.ROBINHOOD,
+        account_type=AccountType.TAXABLE,
+        symbol="VOO",
+        asset_type=AssetType.ETF,
+        quantity=Decimal("10"),
+        average_cost=Decimal("400"),
+        market_price=Decimal("500"),
+        market_value=Decimal("5000"),
+        as_of=as_of,
+        source="robin_stocks:readonly",
+    )
+    o5l8_pos = Position(
+        account_id="fidelity_6666",
+        broker=Broker.FIDELITY,
+        account_type=AccountType.TRADITIONAL_IRA,
+        symbol="O5L8",
+        asset_type=AssetType.MUTUAL_FUND,
+        quantity=Decimal("500"),
+        average_cost=None,
+        market_price=Decimal("155.46"),
+        market_value=Decimal("77730"),
+        as_of=as_of,
+        source="snaptrade:readonly:fidelity",
+    )
+
+    queried_symbols: list[str] = []
+
+    class _FakeProvider:
+        def fetch_latest_prices(self, symbols: list[str]) -> list[MarketPrice]:
+            queried_symbols.extend(symbols)
+            return [
+                MarketPrice(
+                    symbol="VOO",
+                    price_date=as_of.date(),
+                    close_price=Decimal("510"),
+                    source="yfinance",
+                )
+            ]
+
+    prices = _fetch_sync_market_prices(
+        accounts=[rh_acct, k401_acct],
+        positions=[voo_pos, o5l8_pos],
+        live_prices=True,
+        ref_date=as_of.date(),
+        sync_source="robin_stocks:readonly",
+        market_provider=_FakeProvider(),  # type: ignore[arg-type]
+    )
+    assert queried_symbols == ["VOO"]
+    by_sym = {mp.symbol: mp for mp in prices}
+    assert by_sym["VOO"].close_price == Decimal("510")
+    assert by_sym["O5L8"].close_price == Decimal("155.46")
+    assert by_sym["O5L8"].source == "broker_nav_carryforward"
+
+

@@ -425,6 +425,52 @@ def _merge_with_other_brokers(
     return merged_accounts, merged_positions, merged_cash, preserved_brokers
 
 
+def _fetch_sync_market_prices(
+    *,
+    accounts: list[Account],
+    positions: list[Position],
+    live_prices: bool,
+    ref_date: date,
+    sync_source: str,
+    market_provider: MarketDataProvider | None = None,
+) -> list[MarketPrice]:
+    """Fetch live prices for non-401(k) holdings and carry forward broker NAV for gaps."""
+    if not live_prices or not positions:
+        return [
+            MarketPrice(
+                symbol=pos.symbol,
+                price_date=ref_date,
+                close_price=pos.market_price,
+                source=sync_source,
+            )
+            for pos in positions
+            if pos.market_price is not None
+        ]
+
+    k401_ids = {acct.account_id for acct in accounts if is_401k_account(acct)}
+    provider = market_provider or YFinanceMarketDataProvider()
+    symbols = sorted({pos.symbol for pos in positions if pos.account_id not in k401_ids})
+    market_prices = list(provider.fetch_latest_prices(symbols)) if symbols else []
+    fetched_syms = {mp.symbol.upper() for mp in market_prices}
+    for pos in positions:
+        sym = pos.symbol.upper()
+        if sym not in fetched_syms and pos.market_price is not None:
+            market_prices.append(
+                MarketPrice(
+                    symbol=pos.symbol,
+                    price_date=ref_date,
+                    close_price=pos.market_price,
+                    source=(
+                        "broker_nav_carryforward"
+                        if pos.account_id in k401_ids
+                        else sync_source
+                    ),
+                )
+            )
+            fetched_syms.add(sym)
+    return market_prices
+
+
 def _cmd_sync_robinhood(
     *,
     config_path: Path,
@@ -628,34 +674,14 @@ def _cmd_sync_snaptrade(
             cash_balances=cash_balances,
         )
 
-    market_prices: list[MarketPrice] = []
-    if live_prices and positions:
-        provider = market_provider or YFinanceMarketDataProvider()
-        symbols = sorted({pos.symbol for pos in positions})
-        market_prices = provider.fetch_latest_prices(symbols)
-        fetched_syms = {mp.symbol for mp in market_prices}
-        for pos in positions:
-            if pos.symbol not in fetched_syms and pos.market_price is not None:
-                market_prices.append(
-                    MarketPrice(
-                        symbol=pos.symbol,
-                        price_date=ref_date,
-                        close_price=pos.market_price,
-                        source=sync_source,
-                    )
-                )
-                fetched_syms.add(pos.symbol)
-    else:
-        market_prices = [
-            MarketPrice(
-                symbol=pos.symbol,
-                price_date=ref_date,
-                close_price=pos.market_price,
-                source=sync_source,
-            )
-            for pos in positions
-            if pos.market_price is not None
-        ]
+    market_prices = _fetch_sync_market_prices(
+        accounts=accounts,
+        positions=positions,
+        live_prices=live_prices,
+        ref_date=ref_date,
+        sync_source=sync_source,
+        market_provider=market_provider,
+    )
 
     snapshot = build_portfolio_snapshot(
         accounts=accounts,
