@@ -146,6 +146,12 @@ class DossierSummary(BaseModel):
     last_reviewed: date | None = None
     valid_until: date | None = None
     next_review_after: date | None = None
+    guidance_trend: str = ""  # RAISED | INLINE | CUT | MISSING
+    roic_ttm_pct: Decimal | None = None
+    net_share_change_3y_pct: Decimal | None = None
+    sbc_pct_of_fcf: Decimal | None = None
+    red_team_status: str = ""  # PASSED | CONCERNS_UNRESOLVED | SKIPPED
+    red_team_concerns: list[str] = Field(default_factory=list)
     tags: list[str] = Field(default_factory=list)
 
     @property

@@ -241,6 +241,19 @@ def evaluate_portfolio_decisions(
                 yellow_reasons.append(
                     "AI 投研层标记 YELLOW_ANTI_FOMO（交叉背离 / 绝对合理性 / 周期高位 / 防抖带）"
                 )
+            if dossier.guidance_trend.strip().upper() == "CUT":
+                yellow_reasons.append(
+                    "业绩指引下调/核心增速失速（guidance_trend=CUT），严禁左侧接飞刀"
+                )
+            if dossier.red_team_status.strip().upper() == "CONCERNS_UNRESOLVED":
+                yellow_reasons.append(
+                    "空头红队存在未化解高危异议（red_team_status=CONCERNS_UNRESOLVED），"
+                    "压制为 YELLOW_ANTI_FOMO"
+                )
+                if dossier.red_team_concerns:
+                    risks.extend(
+                        f"红队质询：{concern}" for concern in dossier.red_team_concerns
+                    )
         elif thesis is not None:
             effective_status = thesis.status
             buy_zone_price = valuation.bear_value if valuation is not None else None

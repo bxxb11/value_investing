@@ -1735,6 +1735,64 @@ def build_parser() -> argparse.ArgumentParser:
     )
     alloc_p.add_argument("--clear-overrides", action="store_true")
 
+    rp_p = subparsers.add_parser(
+        "research-pack",
+        help="Layer 1 PIT valuation, ROIC/ROE, SBC/buyback/share-count & guidance pack.",
+    )
+    rp_p.add_argument("ticker", help="Equity ticker symbol (e.g. MCD, MSFT, NVDA).")
+    rp_p.add_argument(
+        "--as-of",
+        type=date.fromisoformat,
+        default=None,
+        help="Strict point-in-time cutoff date YYYY-MM-DD (default: today).",
+    )
+    rp_p.add_argument(
+        "--window-start",
+        default=None,
+        help="Optional dynamic valuation window start quarter (e.g. 2021-Q1).",
+    )
+    rp_p.add_argument(
+        "--format",
+        choices=["json", "markdown"],
+        default="json",
+        dest="output_format",
+    )
+
+    sf_p = subparsers.add_parser(
+        "slice-filing",
+        help="Layer 1 SEC EDGAR 10-K/10-Q/8-K on-demand section slicer with local cache.",
+    )
+    sf_p.add_argument("ticker", help="Equity ticker symbol (e.g. MCD, MSFT).")
+    sf_p.add_argument(
+        "--form",
+        default="10-K",
+        choices=["10-K", "10-Q", "8-K"],
+        help="SEC filing form type (default: 10-K).",
+    )
+    sf_p.add_argument(
+        "--sections",
+        default="item1,item1a,item7,segments",
+        help="Comma-separated sections: item1,item1a,item7,segments,guidance.",
+    )
+    sf_p.add_argument(
+        "--as-of",
+        type=date.fromisoformat,
+        default=None,
+        help="Strict point-in-time cutoff date YYYY-MM-DD (default: today).",
+    )
+    sf_p.add_argument(
+        "--max-chars",
+        type=int,
+        default=6000,
+        help="Maximum character budget per section (default: 6000).",
+    )
+
+    vd_p = subparsers.add_parser(
+        "validate-dossiers",
+        help="Validate all knowledge/dossiers/*.md files against the strict Frontmatter contract.",
+    )
+    vd_p.add_argument("--knowledge-dir", type=Path, default=Path("knowledge"))
+
     return parser
 
 
@@ -2102,6 +2160,47 @@ def main(argv: list[str] | None = None) -> int:
             overrides=args.override,
             clear_overrides=args.clear_overrides,
         )
+    if args.command == "research-pack":
+        from investment_agent.research import (
+            fetch_and_build_research_pack,
+            format_research_pack_markdown,
+        )
+
+        pack = fetch_and_build_research_pack(
+            args.ticker,
+            as_of=args.as_of,
+            window_start=args.window_start,
+        )
+        if args.output_format == "markdown":
+            print(format_research_pack_markdown(pack))
+        else:
+            print(pack.model_dump_json(indent=2))
+        return 0
+    if args.command == "slice-filing":
+        from investment_agent.research import SecFilingSlicer
+
+        sections = [s.strip() for s in args.sections.split(",") if s.strip()]
+        slicer = SecFilingSlicer()
+        result = slicer.fetch_and_slice(
+            args.ticker,
+            form_type=args.form,
+            sections=sections,
+            as_of=args.as_of,
+            max_chars_per_section=args.max_chars,
+        )
+        print(result.model_dump_json(indent=2))
+        return 0
+    if args.command == "validate-dossiers":
+        store = KnowledgeStore(args.knowledge_dir)
+        errors_by_file = store.validate_all_dossiers()
+        dossiers = store.load_dossiers()
+        payload = {
+            "status": "INVALID" if errors_by_file else "VALID",
+            "dossiers_checked": len(dossiers),
+            "errors": errors_by_file,
+        }
+        print(json.dumps(payload, indent=2, ensure_ascii=False))
+        return 1 if errors_by_file else 0
     return 1
 
 

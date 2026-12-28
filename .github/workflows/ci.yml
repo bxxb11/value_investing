@@ -25,7 +25,8 @@ jobs:
       - name: Run Pytest suite
         run: uv run pytest -v
 
-      - name: Validate constitution and run demo
+      - name: Validate constitution, dossiers, and run demo
         run: |
           uv run python -m investment_agent validate-constitution
+          uv run python -m investment_agent validate-dossiers
           uv run python -m investment_agent demo

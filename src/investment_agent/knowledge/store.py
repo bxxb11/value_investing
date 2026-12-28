@@ -79,6 +79,15 @@ def _parse_opt_decimal(val: Any) -> Decimal | None:
     return dec if dec > Decimal("0") else None
 
 
+def _parse_signed_decimal(val: Any) -> Decimal | None:
+    if val is None or val == "":
+        return None
+    try:
+        return Decimal(str(val))
+    except InvalidOperation:
+        return None
+
+
 class KnowledgeStore:
     """Read/write store for ``knowledge/`` (dossiers + overrides.yaml)."""
 
@@ -195,6 +204,12 @@ class KnowledgeStore:
             primary_metric = str(
                 meta.get("primary_gate_metric") or meta.get("valuation_anchor_metric") or ""
             ).strip()
+            rt_concerns_raw = meta.get("red_team_concerns") or []
+            rt_concerns = (
+                [str(c).strip() for c in rt_concerns_raw if str(c).strip()]
+                if isinstance(rt_concerns_raw, list)
+                else []
+            )
             summaries[sym] = DossierSummary(
                 symbol=sym,
                 asset_track=str(meta.get("asset_track") or "SATELLITE_STOCK").strip().upper(),
@@ -213,9 +228,103 @@ class KnowledgeStore:
                 last_reviewed=_parse_opt_date(meta.get("last_reviewed")),
                 valid_until=_parse_opt_date(meta.get("valid_until")),
                 next_review_after=_parse_opt_date(meta.get("next_review_after")),
+                guidance_trend=str(meta.get("guidance_trend") or "").strip().upper(),
+                roic_ttm_pct=_parse_signed_decimal(meta.get("roic_ttm_pct")),
+                net_share_change_3y_pct=_parse_signed_decimal(meta.get("net_share_change_3y_pct")),
+                sbc_pct_of_fcf=_parse_signed_decimal(meta.get("sbc_pct_of_fcf")),
+                red_team_status=str(meta.get("red_team_status") or "").strip().upper(),
+                red_team_concerns=rt_concerns,
                 tags=tags,
             )
         return summaries
+
+    def validate_dossier_file(self, path: Path) -> list[str]:
+        """Validate a single dossier Markdown file against the strict Frontmatter contract."""
+        errors: list[str] = []
+        text = path.read_text(encoding="utf-8")
+        meta, _body = _parse_frontmatter(text)
+        if not meta:
+            return [f"{path.name}: 缺少有效的 YAML Frontmatter (--- ... ---)"]
+
+        ticker = str(meta.get("ticker") or meta.get("symbol") or "").strip().upper()
+        if not ticker or ticker == "TICKER":
+            errors.append(f"{path.name}: 缺少有效 ticker 字段")
+
+        track = str(meta.get("asset_track") or "").strip().upper()
+        if track not in {"CORE_ETF", "SATELLITE_STOCK"}:
+            errors.append(
+                f"{path.name}: asset_track='{track}' 非法（仅允许 CORE_ETF / SATELLITE_STOCK）"
+            )
+
+        status = str(meta.get("status") or "").strip().lower()
+        if status not in {"healthy", "watch", "deteriorating", "invalidated"}:
+            errors.append(f"{path.name}: status='{status}' 非法")
+
+        signal = str(meta.get("research_signal") or "").strip().upper()
+        allowed_signals = {
+            "CIRCUIT_BREAKER_HOLD",
+            "GRAY_DATA_MISSING",
+            "YELLOW_ANTI_FOMO",
+            "GREEN_BUY_ZONE",
+        }
+        if signal not in allowed_signals:
+            errors.append(
+                f"{path.name}: research_signal='{signal}' 非法（仅允许 {sorted(allowed_signals)}）"
+            )
+
+        conf = str(meta.get("percentile_confidence") or "").strip().upper()
+        if conf not in {"HIGH", "LOW", "MISSING"}:
+            errors.append(f"{path.name}: percentile_confidence='{conf}' 非法")
+
+        if _parse_opt_date(meta.get("last_reviewed")) is None:
+            errors.append(f"{path.name}: 缺少有效 ISO 日期 last_reviewed")
+        if _parse_opt_date(meta.get("valid_until")) is None:
+            errors.append(f"{path.name}: 缺少有效 ISO 日期 valid_until")
+
+        guidance = str(meta.get("guidance_trend") or "").strip().upper()
+        if guidance and guidance not in {"RAISED", "INLINE", "CUT", "MISSING"}:
+            errors.append(f"{path.name}: guidance_trend='{guidance}' 非法")
+
+        rt_status = str(meta.get("red_team_status") or "").strip().upper()
+        if rt_status and rt_status not in {"PASSED", "CONCERNS_UNRESOLVED", "SKIPPED"}:
+            errors.append(f"{path.name}: red_team_status='{rt_status}' 非法")
+
+        # Cross-field consistency guardrails
+        if signal == "CIRCUIT_BREAKER_HOLD":
+            uf = meta.get("unfreeze_conditions") or []
+            if not isinstance(uf, list) or len(uf) == 0:
+                errors.append(
+                    f"{path.name}: CIRCUIT_BREAKER_HOLD 必须填写对称解封条件 unfreeze_conditions"
+                )
+
+        if signal == "GREEN_BUY_ZONE":
+            if conf != "HIGH":
+                errors.append(f"{path.name}: GREEN_BUY_ZONE 要求 percentile_confidence == HIGH")
+            if _parse_opt_decimal(meta.get("buy_zone_price")) is None:
+                errors.append(f"{path.name}: GREEN_BUY_ZONE 必须填写正数 buy_zone_price")
+            if guidance == "CUT":
+                errors.append(
+                    f"{path.name}: guidance_trend=CUT 时禁止标为 GREEN_BUY_ZONE（严禁接飞刀）"
+                )
+            if rt_status == "CONCERNS_UNRESOLVED":
+                errors.append(
+                    f"{path.name}: red_team_status=CONCERNS_UNRESOLVED 时禁止标为 GREEN_BUY_ZONE"
+                )
+
+        return errors
+
+    def validate_all_dossiers(self) -> dict[str, list[str]]:
+        """Validate all non-template dossier files in ``knowledge/dossiers/``."""
+        results: dict[str, list[str]] = {}
+        if not self.dossiers_dir.is_dir():
+            return results
+        for path in sorted(self.dossiers_dir.glob("*.md")):
+            if path.name.startswith("_") or path.name.startswith("."):
+                continue
+            errs = self.validate_dossier_file(path)
+            if errs:
+                results[path.name] = errs
+        return results
 
     def load_industries(self) -> list[IndustryTrackSummary]:
         if not self.industries_dir.is_dir():

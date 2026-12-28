@@ -21,26 +21,25 @@ You act as the **Retrospective & Knowledge Distillation Lead**. Your goal is to 
 Run these read-only / ledger commands before making any judgment:
 ```bash
 uv run python -m investment_agent knowledge-status
-uv run python -m investment_agent review-outcomes          # or --offline in air-gapped env
-uv run python -m investment_agent detect-patterns
+uv run python -m investment_agent validate-dossiers
 uv run python -m investment_agent simulate-goal --format markdown   # monthly / when calibrating $2M track
 ```
 
 ### Step 2: Process vs. Outcome Attribution (4 Quadrants)
-Classify each evaluated outcome (`validated`, `falsified`, `missed_upside`, `inconclusive`) and repeated rejection into:
-- **Good Process + Good Outcome**: Increase lesson confidence.
+Classify each recent decision in `knowledge/ledger/decision_logs.jsonl` and repeated override/rejection into:
+- **Good Process + Good Outcome**: Reinforce discipline; keep thesis & window locked.
 - **Good Process + Bad Outcome**: Luck / base-rate variance — **DO NOT** tweak rules over normal noise.
-- **Bad Rule / Blind Spot + Bad Outcome**: Candidate for a new `LessonCard` or Markdown constitution adjustment proposal.
-- **Bad Discipline + Good Outcome**: Survivor bias alert — reinforce Pre-Trade Challenge & Feynman Check.
+- **Bad Rule / Blind Spot + Bad Outcome**: Candidate for a Markdown constitution or Skill adjustment proposal.
+- **Bad Discipline + Good Outcome**: Survivor bias alert — reinforce Pre-Trade Challenge, Red Team & Feynman Check.
 
 ### Step 3: Knowledge Distillation & Decay (`knowledge/`)
-1. Consolidate similar `status: draft` cards in `knowledge/lessons/` into concise `active` cards and increment `evidence_count`.
-2. Mark disproven or obsolete lessons as `superseded` (pointing `superseded_by` to the new lesson ID) or `deprecated`.
-3. Update `knowledge/dossiers/<TICKER>.md` section 6 (Decision & Outcome Review Excerpts) and check if any `knowledge/industries/` track should be archived after 2 stale quarters.
+1. Review active overrides in `knowledge/overrides.yaml` for staleness, approaching TTL (`<= 180d`), or triggered invalidation conditions.
+2. Update `knowledge/dossiers/<TICKER>.md` section 7 (增量演变日志 — Delta only) and run `uv run python -m investment_agent validate-dossiers`.
+3. Check if any `knowledge/industries/` track should be archived after 2 stale quarters.
 
 ### Step 4: Weekly Deep Co-Creation Topic (1 Topic / Week, 1–2 Pages)
-Select **exactly 1** topic from `detect-patterns` (`suggested_weekly_topics`), prioritized by:
-1. **Decision Friction Trigger (Highest)**: Rules rejected `>= 2` times or showing recurring `missed_upside` / `falsified`.
+Select **exactly 1** topic prioritized by:
+1. **Decision Friction Trigger (Highest)**: Rules repeatedly overridden or satellite theses experiencing `>= 20%` drawdown / `guidance_trend == CUT`.
 2. **Industry Learning Ladder**: Next module (Business Model → Profit Pool → Valuation Traps → Moat Comparison) for one of the 2–3 active tracks in `knowledge/industries/`.
 3. **Portfolio Hidden Risks & Behavioral Blind Spots**: ETF look-through overlap, tax-lot / wash-sale timing, or overvaluation-zone discipline.
 
