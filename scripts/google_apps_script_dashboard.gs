@@ -24,6 +24,7 @@ var TAB_NAMES = {
   STRATEGY: "Strategy_Signals",
   HISTORY: "History_NLV",
   GOAL: "Goal_Simulator",
+  TAX: "Tax_Saving",
   OVERVIEW: "Overview",
 };
 
@@ -293,6 +294,12 @@ function applyDashboardPayload_(payload) {
     var histSheet = getOrCreateSheet_(ss, TAB_NAMES.HISTORY);
     historyRowsTotal = upsertHistoryRows_(histSheet, payload.history_nlv_rows, tz);
     updatedTabs.push(TAB_NAMES.HISTORY);
+  }
+
+  // 6. Tax_Saving (preserves user-edited blue assumption cells B3:B6)
+  if (payload.tax_blocks && typeof payload.tax_blocks === "object") {
+    updateTaxSavingTab_(ss, payload.tax_blocks);
+    updatedTabs.push(TAB_NAMES.TAX);
   }
 
   // Initialize Goal_Simulator / Dashboard only if missing (never overwrite user Goal inputs!)
@@ -708,6 +715,301 @@ function buildGoalSimulatorTab_(ss) {
   sheet.insertChart(chart);
 }
 
+function updateTaxSavingTab_(ss, taxBlocks) {
+  var sheet = getOrCreateSheet_(ss, TAB_NAMES.TAX);
+  ensureSheetSize_(sheet, 80, 16);
+
+  // Preserve user-edited blue assumption cells B3:B6 across daily refreshes
+  var existingB3B6 = null;
+  if (sheet.getLastRow() >= 6) {
+    var vals = sheet.getRange("B3:B6").getValues();
+    var forms = sheet.getRange("B3:B6").getFormulas();
+    existingB3B6 = [];
+    for (var idx = 0; idx < 4; idx++) {
+      var hasCustom = forms[idx][0] !== "" || (vals[idx][0] !== "" && vals[idx][0] !== null);
+      existingB3B6.push(hasCustom ? (forms[idx][0] !== "" ? forms[idx][0] : vals[idx][0]) : null);
+    }
+  }
+
+  // Only clear rows 10+ so header/input cells A1:F9 stay intact (breakApart prevents merge errors)
+  var maxRows = sheet.getMaxRows();
+  if (maxRows >= 10) {
+    var clearRange = sheet.getRange(10, 1, maxRows - 9, sheet.getMaxColumns());
+    clearRange.breakApart();
+    clearRange.clearContent();
+    clearRange.clearFormat();
+  }
+  sheet.clearConditionalFormatRules();
+
+  sheet.setColumnWidth(1, 145);
+  sheet.setColumnWidth(2, 120);
+  sheet.setColumnWidth(3, 165);
+  sheet.setColumnWidth(4, 155);
+  sheet.setColumnWidth(5, 165);
+  sheet.setColumnWidth(6, 135);
+
+  sheet
+    .getRange("A1:F1")
+    .merge()
+    .setValue("🧾 Robinhood 年度税务追踪 & 省税行动试算（改蓝底税率/结转额立即重算）")
+    .setBackground(THEME.HEADER_BG)
+    .setFontColor(THEME.HEADER_FG)
+    .setFontWeight("bold")
+    .setFontSize(13)
+    .setHorizontalAlignment("center")
+    .setVerticalAlignment("middle");
+  sheet.setRowHeight(1, 34);
+
+  // Left block: blue editable assumptions (A2:C6)
+  sheet
+    .getRange("A2:C2")
+    .setValues([["假设参数（蓝色可改）", "数值", "说明"]])
+    .setBackground("#E2E8F0")
+    .setFontWeight("bold")
+    .setFontColor(THEME.TEXT);
+
+  var defaults = [
+    "=" + ovLookupNum_("tax_st_rate_pct", 0.46),
+    "=" + ovLookupNum_("tax_lt_rate_pct", 0.33),
+    "=" + ovLookupNum_("tax_carryforward_usd", 0),
+    0,
+  ];
+  var finalB = [];
+  for (var b = 0; b < 4; b++) {
+    finalB.push([existingB3B6 && existingB3B6[b] !== null ? existingB3B6[b] : defaults[b]]);
+  }
+  sheet
+    .getRange("A3:A6")
+    .setValues([
+      ["短期资本利得税率 (ST)"],
+      ["长期资本利得税率 (LT)"],
+      ["上期亏损结转 (USD)"],
+      ["他行当年已实现净盈亏"],
+    ]);
+  sheet.getRange("B3:B6").setValues(finalB);
+  sheet
+    .getRange("C3:C6")
+    .setValues([
+      ["联邦+加州综合边际税率"],
+      ["持有>1年税率(含加州税)"],
+      ["去年 Schedule D 结转"],
+      ["手动填 Fidelity 等(+盈/-亏)"],
+    ]);
+  sheet
+    .getRange("B3:B6")
+    .setBackground(THEME.INPUT_BG)
+    .setFontColor(THEME.INPUT_FG)
+    .setFontWeight("bold")
+    .setHorizontalAlignment("right");
+  sheet.getRange("B3:B4").setNumberFormat("0.0%");
+  sheet.getRange("B5:B6").setNumberFormat("$#,##0.00;-$#,##0.00;$0.00");
+
+  // Right block: live summary formulas pulling Overview + B3:B6 (D2:F9)
+  sheet
+    .getRange("D2:F2")
+    .merge()
+    .setValue("年度税务与省税实时测算")
+    .setBackground("#E2E8F0")
+    .setFontWeight("bold")
+    .setHorizontalAlignment("center");
+
+  var rhSt = ovLookupNum_("tax_realized_st_usd", 0);
+  var rhLt = ovLookupNum_("tax_realized_lt_usd", 0);
+  var rhNet = ovLookupNum_("tax_net_realized_usd", 0);
+  var rhSells = ovLookupNum_("tax_ytd_sell_proceeds_usd", 0);
+  var rhSellCnt = ovLookupNum_("tax_ytd_sell_count", 0);
+  var rhLossPool = "ABS(" + ovLookupNum_("tax_unrealized_loss_pool_usd", 0) + ")";
+  var netStExpr = "(" + rhSt + "+B6-B5)";
+  var totNetExpr = "(" + rhNet + "+B6-B5)";
+  var taxableStExpr = "MAX(0," + netStExpr + "+MIN(0," + rhLt + "))";
+  var taxableLtExpr = "MAX(0," + rhLt + "+MIN(0," + netStExpr + "))";
+
+  var useStExpr = "MIN(" + rhLossPool + "," + taxableStExpr + ")";
+  var useLtExpr = "MIN(MAX(0," + rhLossPool + "-" + taxableStExpr + ")," + taxableLtExpr + ")";
+  var useOrdExpr =
+    "MIN(MAX(0," +
+    rhLossPool +
+    "-" +
+    taxableStExpr +
+    "-" +
+    taxableLtExpr +
+    "),MAX(0,3000+MIN(0," +
+    totNetExpr +
+    ")))";
+
+  var summaryRows = [
+    ["RH 卖出笔数 / 净额", "=" + rhSellCnt + '&" 笔 / "&TEXT(' + rhSells + ',"$#,##0.00")', ""],
+    ["已实现净盈亏(含他行/结转)", "=" + totNetExpr, ""],
+    [
+      "预计净税负 ($)",
+      "=" + taxableStExpr + "*B3+" + taxableLtExpr + "*B4",
+      "",
+    ],
+    ["归零需收割浮亏", "=MAX(0," + totNetExpr + ")", ""],
+    ["满额$3K建议收割目标", "=MAX(0," + totNetExpr + "+3000)", ""],
+    [
+      "最大可省税额 (估算)",
+      "=" + useStExpr + "*B3+" + useLtExpr + "*B4+" + useOrdExpr + "*B3",
+      "",
+    ],
+    ["数据完整度状态", "=" + ovLookup_("tax_data_status"), ""],
+  ];
+  sheet.getRange("E3:F9").breakApart();
+  sheet.getRange("D3:F9").setValues(summaryRows);
+  for (var sr = 3; sr <= 9; sr++) {
+    sheet.getRange(sr, 5, 1, 2).merge();
+  }
+  sheet.getRange("E4:E8").setNumberFormat("$#,##0.00;-$#,##0.00;$0.00");
+  sheet.getRange("E3:E9").setFontWeight("bold").setHorizontalAlignment("right");
+
+  var statusCell = sheet.getRange("E9:F9");
+  var cfRules = [
+    SpreadsheetApp.newConditionalFormatRule()
+      .whenTextContains("待补齐")
+      .setBackground(THEME.AMBER_BG)
+      .setFontColor(THEME.AMBER_FG)
+      .setBold(true)
+      .setRanges([statusCell])
+      .build(),
+    SpreadsheetApp.newConditionalFormatRule()
+      .whenTextEqualTo("完整")
+      .setBackground(THEME.GREEN_BG)
+      .setFontColor(THEME.GREEN_FG)
+      .setBold(true)
+      .setRanges([statusCell])
+      .build(),
+  ];
+
+  // Dynamic stacked tables starting at Row 11
+  var sections = [
+    { key: "actions", title: "1. 省税行动清单 (Tax Saving To-Do)" },
+    { key: "harvest_candidates", title: "2. 可收割浮亏标的 (Robinhood Taxable TLH Candidates)" },
+    { key: "approaching_lt", title: "3. 即将满 1 年转长期持仓 (Hold for Long-Term)" },
+    { key: "symbol_summaries", title: "4. 分标的年度卖出汇总 (YTD Summary by Symbol)" },
+    { key: "ytd_sells", title: "5. 本年 Robinhood 股票卖出明细 (YTD Realized Sells)" },
+    { key: "options", title: "6. 本年 Robinhood 期权已实现明细 (Options Realized)" },
+    { key: "fifo_drifts", title: "7. FIFO 持仓核对差异 (FIFO vs Snapshot Drift)" },
+  ];
+
+  var curRow = 11;
+  if (taxBlocks && typeof taxBlocks === "object") {
+    for (var s = 0; s < sections.length; s++) {
+      var sec = sections[s];
+      var rows = taxBlocks[sec.key];
+      if (!Array.isArray(rows) || !rows.length) {
+        continue;
+      }
+      var rect = normalizeRect_(rows);
+      var numCols = rect[0].length;
+      ensureSheetSize_(sheet, curRow + rect.length + 4, numCols);
+      sheet
+        .getRange(curRow, 1, 1, Math.min(Math.max(numCols, 6), sheet.getMaxColumns()))
+        .merge()
+        .setValue(sec.title)
+        .setBackground("#E2E8F0")
+        .setFontColor(THEME.TEXT)
+        .setFontWeight("bold");
+      curRow += 1;
+
+      sheet.getRange(curRow, 1, rect.length, numCols).setValues(rect);
+      sheet
+        .getRange(curRow, 1, 1, numCols)
+        .setBackground(THEME.HEADER_BG)
+        .setFontColor(THEME.HEADER_FG)
+        .setFontWeight("bold")
+        .setWrap(true);
+
+      if (rect.length >= 2) {
+        var dataRows = rect.length - 1;
+        var dataStart = curRow + 1;
+        if (sec.key === "actions") {
+          sheet.getRange(dataStart, 4, dataRows, 1).setNumberFormat("$#,##0.00");
+          var prioRange = sheet.getRange(dataStart, 1, dataRows, 1);
+          cfRules.push(
+            SpreadsheetApp.newConditionalFormatRule()
+              .whenTextEqualTo("HIGH")
+              .setBackground(THEME.RED_BG)
+              .setFontColor(THEME.RED_FG)
+              .setBold(true)
+              .setRanges([prioRange])
+              .build(),
+            SpreadsheetApp.newConditionalFormatRule()
+              .whenTextEqualTo("MEDIUM")
+              .setBackground(THEME.AMBER_BG)
+              .setFontColor(THEME.AMBER_FG)
+              .setBold(true)
+              .setRanges([prioRange])
+              .build()
+          );
+        } else if (sec.key === "harvest_candidates") {
+          sheet.getRange(dataStart, 5, dataRows, 1).setNumberFormat("#,##0.####");
+          sheet.getRange(dataStart, 6, dataRows, 3).setNumberFormat("$#,##0.00");
+          sheet.getRange(dataStart, 9, dataRows, 1).setNumberFormat("0.0%");
+          sheet.getRange(dataStart, 11, dataRows, 1).setNumberFormat("$#,##0.00");
+          cfRules.push(
+            SpreadsheetApp.newConditionalFormatRule()
+              .whenTextEqualTo("是")
+              .setBackground(THEME.RED_BG)
+              .setFontColor(THEME.RED_FG)
+              .setBold(true)
+              .setRanges([sheet.getRange(dataStart, 4, dataRows, 1)])
+              .build(),
+            SpreadsheetApp.newConditionalFormatRule()
+              .whenTextEqualTo("是")
+              .setBackground(THEME.AMBER_BG)
+              .setFontColor(THEME.AMBER_FG)
+              .setBold(true)
+              .setRanges([sheet.getRange(dataStart, 12, dataRows, 1)])
+              .build()
+          );
+        } else if (sec.key === "approaching_lt") {
+          sheet.getRange(dataStart, 6, dataRows, 1).setNumberFormat("#,##0.####");
+          sheet.getRange(dataStart, 7, dataRows, 4).setNumberFormat("$#,##0.00");
+        } else if (sec.key === "symbol_summaries") {
+          sheet.getRange(dataStart, 2, dataRows, 1).setNumberFormat("#,##0");
+          sheet.getRange(dataStart, 3, dataRows, 1).setNumberFormat("#,##0.####");
+          sheet.getRange(dataStart, 4, dataRows, 6).setNumberFormat("$#,##0.00");
+          sheet.getRange(dataStart, 10, dataRows, 1).setNumberFormat("#,##0");
+        } else if (sec.key === "ytd_sells") {
+          sheet.getRange(dataStart, 4, dataRows, 1).setNumberFormat("#,##0.####");
+          sheet.getRange(dataStart, 5, dataRows, 8).setNumberFormat("$#,##0.00");
+          cfRules.push(
+            SpreadsheetApp.newConditionalFormatRule()
+              .whenTextContains("是")
+              .setBackground(THEME.RED_BG)
+              .setFontColor(THEME.RED_FG)
+              .setBold(true)
+              .setRanges([sheet.getRange(dataStart, 15, dataRows, 1)])
+              .build(),
+            SpreadsheetApp.newConditionalFormatRule()
+              .whenTextContains("疑似")
+              .setBackground(THEME.AMBER_BG)
+              .setFontColor(THEME.AMBER_FG)
+              .setBold(true)
+              .setRanges([sheet.getRange(dataStart, 15, dataRows, 1)])
+              .build()
+          );
+        } else if (sec.key === "options") {
+          sheet.getRange(dataStart, 7, dataRows, 1).setNumberFormat("#,##0.####");
+          sheet.getRange(dataStart, 8, dataRows, 3).setNumberFormat("$#,##0.00");
+        } else if (sec.key === "fifo_drifts") {
+          sheet.getRange(dataStart, 3, dataRows, 3).setNumberFormat("#,##0.####");
+        }
+      }
+      curRow += rect.length + 2;
+    }
+  } else {
+    sheet
+      .getRange(curRow, 1, 1, 6)
+      .merge()
+      .setValue("等待每日 sync-dashboard 推送最新 Robinhood 税务数据…")
+      .setFontColor(THEME.MUTED);
+  }
+
+  sheet.setConditionalFormatRules(cfRules);
+  sheet.setFrozenRows(1);
+}
+
 function addStyledKpiCard_(sheet, startRow, startCol, title, valueFormula, numFmt, subFormula) {
   var titleRange = sheet.getRange(startRow, startCol, 1, 3);
   var valRange = sheet.getRange(startRow + 1, startCol, 1, 3);
@@ -971,6 +1273,53 @@ function buildMobileDashboardTab_(ss) {
     .getRange("A19:F20")
     .setBorder(true, true, true, true, false, false, THEME.BORDER, SpreadsheetApp.BorderStyle.SOLID);
 
+  // Row 21-22: Compact Robinhood Tax Saving summary strip
+  sheet
+    .getRange("A21:F21")
+    .merge()
+    .setFormula(
+      '="🧾 "&' +
+        ovLookup_("tax_year") +
+        '&" RH 税务: 卖出 "&' +
+        ovLookup_("tax_ytd_sell_count") +
+        '&" 笔 ("&TEXT(' +
+        ovLookupNum_("tax_ytd_sell_proceeds_usd", 0) +
+        ',"$#,##0")&")  ·  净盈亏 "&TEXT(' +
+        ovLookupNum_("tax_net_realized_usd", 0) +
+        ',"+$#,##0;-$#,##0;$0")&"  ·  距年底 "&' +
+        ovLookup_("tax_days_left") +
+        '&" 天"'
+    )
+    .setBackground(THEME.CARD_BG)
+    .setFontColor(THEME.TEXT)
+    .setFontWeight("bold")
+    .setFontSize(9)
+    .setHorizontalAlignment("center")
+    .setVerticalAlignment("middle");
+  sheet
+    .getRange("A22:F22")
+    .merge()
+    .setFormula(
+      '="预计税负 "&TEXT(' +
+        ovLookupNum_("tax_est_owed_usd", 0) +
+        ',"$#,##0")&" · 最大可省 "&TEXT(' +
+        ovLookupNum_("tax_max_potential_saving_usd", 0) +
+        ',"$#,##0")&" · 首要行动: "&' +
+        ovLookup_("tax_top_action")
+    )
+    .setBackground(THEME.SUB_BG)
+    .setFontColor(THEME.MUTED)
+    .setFontSize(8)
+    .setHorizontalAlignment("center")
+    .setVerticalAlignment("middle")
+    .setWrap(true);
+  sheet.setRowHeight(21, 24);
+  sheet.setRowHeight(22, 28);
+  sheet.setRowHeight(23, 8);
+  sheet
+    .getRange("A21:F22")
+    .setBorder(true, true, true, true, false, false, THEME.BORDER, SpreadsheetApp.BorderStyle.SOLID);
+
   // Conditional formatting on status banner A4:F5 (uses same-sheet mirror cell $A$3)
   var bannerRange = sheet.getRange("A4:F5");
   var statusRules = [
@@ -1030,7 +1379,7 @@ function buildMobileDashboardTab_(ss) {
       .setOption("curveType", "none")
       .setOption("width", chartW)
       .setOption("height", chartH)
-      .setPosition(22, 1, 8, 4)
+      .setPosition(25, 1, 8, 4)
       .build()
   );
 
@@ -1048,7 +1397,7 @@ function buildMobileDashboardTab_(ss) {
       .setOption("colors", ["#DC2626"])
       .setOption("width", chartW)
       .setOption("height", 230)
-      .setPosition(36, 1, 8, 4)
+      .setPosition(39, 1, 8, 4)
       .build()
   );
 
@@ -1064,7 +1413,7 @@ function buildMobileDashboardTab_(ss) {
       .setOption("colors", ["#2563EB", "#94A3B8"])
       .setOption("width", chartW)
       .setOption("height", chartH)
-      .setPosition(48, 1, 8, 4)
+      .setPosition(51, 1, 8, 4)
       .build()
   );
 
@@ -1080,7 +1429,7 @@ function buildMobileDashboardTab_(ss) {
       .setOption("colors", ["#10B981", "#CBD5E1"])
       .setOption("width", chartW)
       .setOption("height", chartH)
-      .setPosition(62, 1, 8, 4)
+      .setPosition(65, 1, 8, 4)
       .build()
   );
 
@@ -1096,21 +1445,23 @@ function buildMobileDashboardTab_(ss) {
       .setOption("legend", { position: "right" })
       .setOption("width", chartW)
       .setOption("height", chartH)
-      .setPosition(76, 1, 8, 4)
+      .setPosition(79, 1, 8, 4)
       .build()
   );
 
   sheet
-    .getRange("A91:F91")
+    .getRange("A94:F94")
     .merge()
-    .setValue("完整持仓明细见 Holdings Tab · 退休目标试算见 Goal_Simulator Tab · 纪律告警见 Strategy_Signals Tab")
+    .setValue(
+      "完整持仓见 Holdings · 税务试算见 Tax_Saving · 退休目标见 Goal_Simulator · 纪律告警见 Strategy_Signals"
+    )
     .setBackground(THEME.CARD_BG)
     .setFontColor(THEME.MUTED)
     .setFontSize(8)
     .setHorizontalAlignment("center")
     .setVerticalAlignment("middle")
     .setWrap(true);
-  sheet.setRowHeight(91, 26);
+  sheet.setRowHeight(94, 26);
 }
 
 function setupDashboard() {
@@ -1122,6 +1473,7 @@ function setupDashboard() {
     TAB_NAMES.STRATEGY,
     TAB_NAMES.HISTORY,
     TAB_NAMES.GOAL,
+    TAB_NAMES.TAX,
     TAB_NAMES.OVERVIEW,
   ];
   for (var i = 0; i < ordered.length; i++) {
@@ -1136,6 +1488,10 @@ function setupDashboard() {
   }
 
   buildGoalSimulatorTab_(ss);
+  var taxSheet = ss.getSheetByName(TAB_NAMES.TAX);
+  if (!taxSheet || taxSheet.getLastRow() === 0) {
+    updateTaxSavingTab_(ss, null);
+  }
   buildMobileDashboardTab_(ss);
 
   // Move tabs into clean order without deleting any user-created tabs

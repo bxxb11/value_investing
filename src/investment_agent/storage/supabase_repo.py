@@ -102,15 +102,55 @@ class SupabasePortfolioRepository:
     def append_transactions(self, transactions: list[Transaction]) -> int:
         if not transactions:
             return 0
-        rows = [tx.model_dump(mode="json") for tx in transactions]
-        result = self._request(
-            "POST",
-            "transactions",
-            json_body=rows,
-            params={"on_conflict": "fingerprint"},
-            prefer="resolution=ignore-duplicates,return=representation",
-        )
-        return len(result) if isinstance(result, list) else 0
+        total_inserted = 0
+        chunk_size = 200
+        for idx in range(0, len(transactions), chunk_size):
+            chunk = transactions[idx : idx + chunk_size]
+            rows = [tx.model_dump(mode="json") for tx in chunk]
+            result = self._request(
+                "POST",
+                "transactions",
+                json_body=rows,
+                params={"on_conflict": "fingerprint"},
+                prefer="resolution=ignore-duplicates,return=representation",
+            )
+            if isinstance(result, list):
+                total_inserted += len(result)
+        return total_inserted
+
+    def delete_null_symbol_transactions(self, transactions: list[Transaction]) -> int:
+        """Delete legacy null-symbol rows superseded by incoming rows with resolved symbols."""
+        grouped: dict[tuple[str, str], set[str]] = {}
+        for tx in transactions:
+            if tx.broker_tx_id and tx.broker_tx_id.strip() and tx.symbol and tx.symbol.strip():
+                key = (tx.broker.value, tx.account_id)
+                grouped.setdefault(key, set()).add(tx.broker_tx_id.strip())
+        if not grouped:
+            return 0
+
+        total_deleted = 0
+        chunk_size = 50
+        for (broker_val, acct_id), tx_ids in grouped.items():
+            sorted_ids = sorted(tx_ids)
+            for idx in range(0, len(sorted_ids), chunk_size):
+                chunk = sorted_ids[idx : idx + chunk_size]
+                in_values = ",".join(
+                    '"' + bid.replace("\\", "\\\\").replace('"', '\\"') + '"' for bid in chunk
+                )
+                result = self._request(
+                    "DELETE",
+                    "transactions",
+                    params={
+                        "broker": f"eq.{broker_val}",
+                        "account_id": f"eq.{acct_id}",
+                        "symbol": "is.null",
+                        "broker_tx_id": f"in.({in_values})",
+                    },
+                    prefer="return=representation",
+                )
+                if isinstance(result, list):
+                    total_deleted += len(result)
+        return total_deleted
 
     def save_snapshot(self, snapshot: PortfolioSnapshot) -> int | None:
         self.upsert_accounts(snapshot.accounts)
@@ -252,6 +292,33 @@ class SupabasePortfolioRepository:
             or []
         )
         return [Transaction.model_validate(row) for row in rows]
+
+    def list_all_transactions(
+        self,
+        *,
+        broker: str | None = None,
+        max_rows: int = 10000,
+    ) -> list[Transaction]:
+        """Paginate through all persisted transactions (optionally filtered by broker)."""
+        all_rows: list[Transaction] = []
+        offset = 0
+        while len(all_rows) < max_rows:
+            page_size = min(1000, max_rows - len(all_rows))
+            params: dict[str, str] = {
+                "order": "tx_date.desc,id.desc",
+                "offset": str(offset),
+                "limit": str(page_size),
+            }
+            if broker:
+                params["broker"] = f"eq.{broker.lower()}"
+            rows = self._request("GET", "transactions", params=params) or []
+            if not isinstance(rows, list) or not rows:
+                break
+            all_rows.extend(Transaction.model_validate(row) for row in rows)
+            if len(rows) < page_size:
+                break
+            offset += len(rows)
+        return all_rows
 
     def latest_snapshot(
         self,

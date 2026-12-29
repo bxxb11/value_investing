@@ -189,6 +189,24 @@ class EngineCalibrationConfig(BaseModel):
     max_override_ttl_days: int = Field(default=180, ge=1, le=365)
 
 
+class TaxProfileConfig(BaseModel):
+    """Tax-loss harvesting and YTD realized gain/loss estimation parameters."""
+
+    enabled: bool = True
+    broker_scope: list[str] = Field(default_factory=lambda: ["robinhood"])
+    short_term_tax_rate_pct: Decimal = Field(
+        default=Decimal("46.0"), ge=Decimal("0"), le=Decimal("60")
+    )
+    long_term_tax_rate_pct: Decimal = Field(
+        default=Decimal("33.0"), ge=Decimal("0"), le=Decimal("50")
+    )
+    annual_ordinary_loss_deduction_usd: Decimal = Field(default=Decimal("3000"), ge=Decimal("0"))
+    prior_year_loss_carryforward_usd: Decimal = Field(default=Decimal("0"), ge=Decimal("0"))
+    min_harvest_loss_usd: Decimal = Field(default=Decimal("100"), ge=Decimal("0"))
+    lt_approaching_window_days: int = Field(default=60, ge=1, le=180)
+    year_end_countdown_days: int = Field(default=60, ge=1, le=120)
+
+
 class InvestmentConstitution(BaseModel):
     """Validated Investment Constitution (IPS) configuration."""
 
@@ -202,6 +220,7 @@ class InvestmentConstitution(BaseModel):
     hard_prohibitions: HardProhibitions
     allocation_strategy: AllocationStrategyConfig | None = None
     engine_calibration: EngineCalibrationConfig = Field(default_factory=EngineCalibrationConfig)
+    tax_profile: TaxProfileConfig = Field(default_factory=TaxProfileConfig)
     revision_history: list[dict[str, Any]] = Field(default_factory=list)
 
     @property

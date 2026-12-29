@@ -86,6 +86,7 @@ from investment_agent.models.domain import (
     MarketPrice,
     PortfolioSnapshot,
     Position,
+    Transaction,
 )
 from investment_agent.pdi.engine import evaluate_portfolio_decisions
 from investment_agent.pdi.models import (
@@ -112,6 +113,11 @@ from investment_agent.strategy import (
     format_shield_markdown,
     format_strategy_markdown,
     route_monthly_dca,
+)
+from investment_agent.tax import (
+    RobinhoodTaxReport,
+    analyze_robinhood_taxes,
+    format_tax_report_markdown,
 )
 
 
@@ -567,8 +573,14 @@ def _cmd_sync_robinhood(
 
     snapshot_id: int | None = None
     inserted_txs = 0
+    repaired_null_txs = 0
     if should_save and active_repo is not None:
         active_repo.upsert_accounts(accounts)
+        repaired_null_txs = (
+            active_repo.delete_null_symbol_transactions(transfers.transactions)
+            if hasattr(active_repo, "delete_null_symbol_transactions")
+            else 0
+        )
         inserted_txs = active_repo.append_transactions(transfers.transactions)
         snapshot_id = active_repo.save_snapshot(snapshot)
         if market_prices:
@@ -585,6 +597,7 @@ def _cmd_sync_robinhood(
                 "invested_value": str(snapshot.invested_value),
                 "total_cash": str(snapshot.total_cash),
                 "transactions_parsed": len(transfers.transactions),
+                "transactions_repaired_null_symbol": repaired_null_txs,
                 "transactions_inserted": inserted_txs,
                 "reconciliation_passed": snapshot.reconciliation.passed,
                 "dq_status": snapshot.dq_report.status.value,
@@ -787,6 +800,25 @@ class _EvaluatedPortfolioContext:
     deferred_decisions: list[DecisionLog]
     knowledge_context: KnowledgeContext
     index_valuations: list[IndexValuationSnapshot]
+    tax_report: RobinhoodTaxReport | None = None
+
+
+def _compact_tax_summary(tax_report: RobinhoodTaxReport | None) -> dict[str, Any] | None:
+    if tax_report is None:
+        return None
+    return {
+        "tax_year": tax_report.tax_year,
+        "days_left": tax_report.days_left_in_tax_year,
+        "ytd_sell_count": tax_report.ytd_sell_count,
+        "ytd_net_proceeds_usd": str(tax_report.ytd_net_proceeds_usd),
+        "basis_coverage_pct": str(tax_report.basis_coverage_pct),
+        "net_realized_gain_loss_usd": str(tax_report.net_realized_gain_loss_usd),
+        "estimated_tax_owed_usd": str(tax_report.estimated_tax_owed_usd),
+        "max_potential_tax_saving_usd": str(tax_report.max_potential_tax_saving_usd),
+        "wash_sale_count": tax_report.wash_sale_count,
+        "has_incomplete_data": tax_report.has_incomplete_data,
+        "top_action": tax_report.actions[0].title if tax_report.actions else "",
+    }
 
 
 def _evaluate_portfolio_context(
@@ -984,6 +1016,28 @@ def _evaluate_portfolio_context(
 
     index_valuations = fetch_core_index_valuations(offline=not use_live_prices)
 
+    tax_report: RobinhoodTaxReport | None = None
+    if constitution.tax_profile.enabled and "robinhood" in active:
+        rh_txs: list[Transaction] = []
+        if data_source == "supabase" and active_repo is not None:
+            import contextlib
+
+            with contextlib.suppress(Exception):
+                if hasattr(active_repo, "list_all_transactions"):
+                    rh_txs = active_repo.list_all_transactions(broker="robinhood")
+                else:
+                    rh_txs = active_repo.list_transactions(limit=5000)
+        elif data_source == "csv":
+            rh_tx_path = samples_dir / "robinhood_transactions_sample.csv"
+            if rh_tx_path.is_file():
+                rh_txs = parse_robinhood_transactions_csv(rh_tx_path)
+        tax_report = analyze_robinhood_taxes(
+            snapshot,
+            rh_txs,
+            constitution,
+            as_of_date=snapshot.as_of.date(),
+        )
+
     return _EvaluatedPortfolioContext(
         constitution=constitution,
         active_brokers=active,
@@ -1000,6 +1054,7 @@ def _evaluate_portfolio_context(
         deferred_decisions=deferred_decisions,
         knowledge_context=knowledge_context,
         index_valuations=index_valuations,
+        tax_report=tax_report,
     )
 
 
@@ -1052,6 +1107,7 @@ def _cmd_daily_briefing(
         decision_snapshot=ctx.decision_snapshot,
         index_valuations=ctx.index_valuations,
         dashboard_url=effective_dashboard_url,
+        tax_report=ctx.tax_report,
     )
 
     email_sent = send_briefing_email(briefing, EmailConfig.from_env(), dry_run=dry_run)
@@ -1138,6 +1194,7 @@ def _cmd_daily_briefing(
                     for ov in ctx.knowledge_context.active_overrides
                 ],
                 "ips_warnings": ctx.pdi_result.ips_warnings,
+                "tax_summary": _compact_tax_summary(ctx.tax_report),
             },
             indent=2,
         )
@@ -1190,6 +1247,7 @@ def _cmd_sync_dashboard(
         knowledge_context=ctx.knowledge_context,
         decision_snapshot=ctx.decision_snapshot,
         index_valuations=ctx.index_valuations,
+        tax_report=ctx.tax_report,
     )
 
     if output_json is not None:
@@ -1217,6 +1275,8 @@ def _cmd_sync_dashboard(
                 "account_rows": len(payload.accounts) - 1,
                 "holding_rows": len(payload.holdings) - 1,
                 "strategy_blocks": {k: len(v) - 1 for k, v in payload.strategy_blocks.items()},
+                "tax_blocks": {k: len(v) - 1 for k, v in payload.tax_blocks.items()},
+                "tax_summary": _compact_tax_summary(ctx.tax_report),
                 "output_json": str(output_json) if output_json is not None else None,
                 "webhook_pushed": push_result.get("pushed", False),
                 "dry_run": push_result.get("dry_run", dry_run),
@@ -1389,6 +1449,125 @@ def _cmd_simulate_goal(
         print(report.model_dump_json(indent=2))
     else:
         print(format_goal_simulation_markdown(report))
+    return 0
+
+
+def _cmd_tax_report(
+    *,
+    config_path: Path,
+    samples_dir: Path,
+    source: str,
+    tax_year: int | None,
+    as_of_date: date | None,
+    robinhood_tx: Path | None,
+    st_rate: Decimal | None,
+    lt_rate: Decimal | None,
+    carryforward: Decimal | None,
+    live_prices: bool | None,
+    output_format: str,
+    repo: SupabasePortfolioRepository | None = None,
+    market_provider: MarketDataProvider | None = None,
+) -> int:
+    constitution = load_constitution(config_path)
+    active = set(constitution.confirmed_baseline.active_brokers)
+    active_repo = repo if repo is not None else _build_supabase_repo()
+
+    snapshot: PortfolioSnapshot | None = None
+    data_source = "csv"
+
+    if source in {"auto", "supabase"}:
+        if active_repo is not None:
+            persisted = active_repo.latest_snapshot(
+                passed_only=True,
+                active_brokers=sorted(active),
+            )
+            if persisted is not None:
+                _, snapshot = persisted
+                data_source = "supabase"
+            elif source == "supabase":
+                print(
+                    "No valid persisted snapshot found in Supabase for active brokers.",
+                    file=sys.stderr,
+                )
+                return 1
+        elif source == "supabase":
+            print(
+                "--source supabase requested, but SUPABASE_URL / SUPABASE_SERVICE_ROLE_KEY "
+                "are not configured.",
+                file=sys.stderr,
+            )
+            return 1
+
+    if snapshot is None:
+        fid_pos = samples_dir / "fidelity_positions_sample.csv" if "fidelity" in active else None
+        fid_tx = samples_dir / "fidelity_transactions_sample.csv" if "fidelity" in active else None
+        if "robinhood" in active:
+            rh_110k = samples_dir / "robinhood_110k_sample.csv"
+            rh_pos = rh_110k if rh_110k.exists() else samples_dir / "robinhood_positions_sample.csv"
+            rh_tx_default = robinhood_tx or (samples_dir / "robinhood_transactions_sample.csv")
+        else:
+            rh_pos = None
+            rh_tx_default = None
+        snapshot, _ = _build_snapshot_from_inputs(
+            fidelity_positions=fid_pos,
+            robinhood_positions=rh_pos,
+            fidelity_tx=fid_tx,
+            robinhood_tx=rh_tx_default,
+            as_of_date=as_of_date or date(2026, 11, 27),
+        )
+        data_source = "csv"
+
+    use_live_prices = (data_source == "supabase") if live_prices is None else live_prices
+    if use_live_prices and snapshot.positions:
+        provider = market_provider or YFinanceMarketDataProvider()
+        k401_ids = {acct.account_id for acct in snapshot.accounts if is_401k_account(acct)}
+        symbols = sorted(
+            {pos.symbol for pos in snapshot.positions if pos.account_id not in k401_ids}
+        )
+        fetched_prices = provider.fetch_latest_prices(symbols) if symbols else []
+        ref_date = as_of_date or date.today()
+        refresh_ts = (
+            datetime(ref_date.year, ref_date.month, ref_date.day, 16, 0, tzinfo=UTC)
+            if as_of_date
+            else datetime.now(UTC)
+        )
+        snapshot = refresh_snapshot_with_market_prices(
+            snapshot,
+            fetched_prices,
+            reference_date=ref_date,
+            as_of=refresh_ts,
+        )
+
+    rh_txs: list[Transaction] = []
+    if data_source == "supabase" and active_repo is not None:
+        if hasattr(active_repo, "list_all_transactions"):
+            rh_txs = active_repo.list_all_transactions(broker="robinhood")
+        else:
+            rh_txs = active_repo.list_transactions(limit=5000)
+        if robinhood_tx is not None:
+            rh_txs.extend(parse_robinhood_transactions_csv(robinhood_tx))
+    else:
+        tx_path = robinhood_tx or (samples_dir / "robinhood_transactions_sample.csv")
+        if tx_path.is_file():
+            rh_txs = parse_robinhood_transactions_csv(tx_path)
+
+    effective_as_of = as_of_date or (
+        date.today() if data_source == "supabase" else snapshot.as_of.date()
+    )
+    report = analyze_robinhood_taxes(
+        snapshot,
+        rh_txs,
+        constitution,
+        tax_year=tax_year,
+        as_of_date=effective_as_of,
+        short_term_tax_rate_pct=st_rate,
+        long_term_tax_rate_pct=lt_rate,
+        prior_year_loss_carryforward_usd=carryforward,
+    )
+    if output_format == "json":
+        print(report.model_dump_json(indent=2))
+    else:
+        print(format_tax_report_markdown(report))
     return 0
 
 
@@ -1792,6 +1971,31 @@ def build_parser() -> argparse.ArgumentParser:
         help="Validate all knowledge/dossiers/*.md files against the strict Frontmatter contract.",
     )
     vd_p.add_argument("--knowledge-dir", type=Path, default=Path("knowledge"))
+
+    tax_p = subparsers.add_parser(
+        "tax-report",
+        help="Compute Robinhood YTD realized sales, wash sales, and tax-saving action plan.",
+    )
+    tax_p.add_argument("--config", type=Path, default=Path("config/investment_constitution.yaml"))
+    tax_p.add_argument("--samples-dir", type=Path, default=Path("data/samples"))
+    tax_p.add_argument("--source", choices=["auto", "csv", "supabase"], default="auto")
+    tax_p.add_argument("--year", type=int, default=None, dest="tax_year")
+    tax_p.add_argument("--as-of", type=date.fromisoformat, default=None)
+    tax_p.add_argument("--robinhood-tx", type=Path, default=None)
+    tax_p.add_argument("--st-rate", type=Decimal, default=None)
+    tax_p.add_argument("--lt-rate", type=Decimal, default=None)
+    tax_p.add_argument("--carryforward", type=Decimal, default=None)
+    tax_p.add_argument(
+        "--live-prices",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+    )
+    tax_p.add_argument(
+        "--format",
+        choices=["markdown", "json"],
+        default="markdown",
+        dest="output_format",
+    )
 
     return parser
 
@@ -2201,6 +2405,20 @@ def main(argv: list[str] | None = None) -> int:
         }
         print(json.dumps(payload, indent=2, ensure_ascii=False))
         return 1 if errors_by_file else 0
+    if args.command == "tax-report":
+        return _cmd_tax_report(
+            config_path=args.config,
+            samples_dir=args.samples_dir,
+            source=args.source,
+            tax_year=args.tax_year,
+            as_of_date=args.as_of,
+            robinhood_tx=args.robinhood_tx,
+            st_rate=args.st_rate,
+            lt_rate=args.lt_rate,
+            carryforward=args.carryforward,
+            live_prices=args.live_prices,
+            output_format=args.output_format,
+        )
     return 1
 
 

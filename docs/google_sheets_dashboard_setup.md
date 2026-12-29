@@ -18,10 +18,10 @@
    - 在 Apps Script 左侧点击 **项目设置（⚙️）→ 脚本属性（Script Properties）→ 添加脚本属性**。
    - 属性名：`WEBHOOK_SECRET`
    - 属性值：一串高强度随机字符串（例如在终端运行 `python3 -c "import secrets; print(secrets.token_urlsafe(32))"` 生成）。
-2. **一键生成 7 个 Tab 与手机优先看板**：
+2. **一键生成 8 个 Tab 与手机优先看板**：
    - 回到 **编辑器（`<>`）**，顶部函数下拉框选择 `setupDashboard`，点击 **运行（Run）**。
    - 首次运行会弹出 Google 授权提示 → 选择你的账号 → `Advanced` → `Go to ... (unsafe)` → `Allow`（这是你自己的私人脚本）。
-   - 完成后表格里会出现 7 个 Tab：`📊 Dashboard`、`Holdings`、`Accounts`、`Strategy_Signals`、`History_NLV`、`Goal_Simulator`、`Overview`。
+   - 完成后表格里会出现 8 个 Tab：`📊 Dashboard`、`Holdings`、`Accounts`、`Strategy_Signals`、`History_NLV`、`Goal_Simulator`、`Tax_Saving`、`Overview`。
 3. **部署私有 Web App Webhook**：
    - 点击右上角 **部署（Deploy）→ 新建部署（New deployment）**。
    - 类型选择 **Web 应用（Web app）**：
@@ -46,9 +46,19 @@
 
 ---
 
+## 升级已有看板脚本（新增 `Tax_Saving` Tab）
+
+如果你此前已部署过 7 Tab 版本看板，按以下 3 步无损升级：
+
+1. 打开 Google Sheet → **扩展程序 → Apps Script**，用最新 [`scripts/google_apps_script_dashboard.gs`](../scripts/google_apps_script_dashboard.gs) 全文覆盖并保存。
+2. 在编辑器顶部选择 `setupDashboard` 点击运行（会自动创建 `Tax_Saving` Tab 并在 `📊 Dashboard` 添加税务汇总卡片，不会清空 `History_NLV` 历史净值或 `Goal_Simulator` 蓝底输入）。
+3. 点击 **部署 → 管理部署（Manage deployments）→ 编辑（铅笔图标）→ 版本选择「新版本（New version）」→ 部署**（Web App URL 保持不变，无需改 GitHub Secrets）。
+
+---
+
 ## 工作日自动更新与 Tab 说明
 
 - **更新频率**：`.github/workflows/daily_dashboard.yml` 在每个美股交易日盘后（**周一至周五 21:45 UTC ≈ 13:45–14:45 PT**）自动执行 `sync-dashboard --source auto`，读取 Supabase 最新快照并用 `yfinance` 刷新盘后收盘价。若当日尚未配置 Secrets，工作流会自动降级为 `--dry-run` 避免误报红灯。
 - **不会污染 Supabase**：看板每日的市价重估记录仅按日期 upsert 写入 `History_NLV` Tab，不会往 Supabase 的 `portfolio_snapshots` 写入假券商快照。
-- **不会覆写你的试算假设**：`Goal_Simulator` Tab 仅在首次不存在时创建，后续每日刷新永不覆写你在蓝底单元格填写的预期年化、定投额、年递增率或年限。
-- **未来升级 Looker Studio（可选）**：所有数据表（`Overview` / `History_NLV` / `Holdings` / `Accounts` / `Strategy_Signals`）均为扁平标准结构；随时可免费打开 Looker Studio 选择 Google Sheets 数据源直接拖拽出图。
+- **不会覆写你的试算假设**：`Goal_Simulator` 蓝底输入及 `Tax_Saving` Tab 的蓝底税率/结转亏损/他行盈亏（`B3:B6`）仅在首次不存在时填充默认公式，后续每日刷新永不覆写你的自定义数值。
+- **未来升级 Looker Studio（可选）**：所有数据表（`Overview` / `History_NLV` / `Holdings` / `Accounts` / `Strategy_Signals` / `Tax_Saving`）均为扁平标准结构；随时可免费打开 Looker Studio 选择 Google Sheets 数据源直接拖拽出图。

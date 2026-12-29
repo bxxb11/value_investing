@@ -61,13 +61,41 @@ def _extract_acct_num(acct: dict[str, Any]) -> str:
     return text
 
 
+_COMPLETED_ORDER_STATES = {"", "filled", "completed", "paid", "settled", "executed"}
+_VOID_DIVIDEND_STATES = {"voided", "reverted", "cancelled", "canceled"}
+
+
+def _resolve_instrument_symbol(
+    rh: Any,
+    inst_url: Any,
+    instrument_cache: dict[str, dict[str, Any]],
+) -> str | None:
+    """Resolve a Robinhood instrument URL to its uppercase ticker symbol using a shared cache."""
+    if not isinstance(inst_url, str) or not inst_url.strip():
+        return None
+    cache_key = inst_url.strip()
+    inst_data = instrument_cache.get(cache_key)
+    if inst_data is None:
+        try:
+            fetched = rh.stocks.get_instrument_by_url(cache_key) or {}
+            inst_data = fetched if isinstance(fetched, dict) else {}
+        except Exception:
+            inst_data = {}
+        instrument_cache[cache_key] = inst_data
+    symbol = str(inst_data.get("symbol") or "").strip().upper()
+    return symbol or None
+
+
 def fetch_robin_stocks_bundle(
     *,
     pickle_name: str = "robinhood",
     include_orders: bool = True,
     include_dividends: bool = True,
+    include_options: bool = True,
+    max_orders: int | None = None,
+    max_dividends: int | None = None,
 ) -> dict[str, Any]:
-    """Fetch read-only multi-account (Taxable + Roth IRA) holdings, orders, and dividends."""
+    """Fetch read-only multi-account (Taxable + Roth IRA) holdings, orders, options & dividends."""
     import robin_stocks.robinhood as rh
 
     pickle_path = _default_pickle_path(pickle_name)
@@ -112,6 +140,9 @@ def fetch_robin_stocks_bundle(
     price_cache: dict[str, str | None] = {}
     positions: list[dict[str, Any]] = []
     orders: list[dict[str, Any]] = []
+    option_orders: list[dict[str, Any]] = []
+    seen_order_ids: set[str] = set()
+    seen_option_order_ids: set[str] = set()
 
     for acct in accounts:
         acct_num = str(acct.get("account_number") or "").strip() or None
@@ -150,10 +181,61 @@ def fetch_robin_stocks_bundle(
             for ord_item in acct_orders:
                 if not isinstance(ord_item, dict):
                     continue
+                state = str(ord_item.get("state") or "").strip().lower()
+                if state and state not in _COMPLETED_ORDER_STATES:
+                    continue
+                ord_id = str(ord_item.get("id") or "").strip()
+                if ord_id:
+                    if ord_id in seen_order_ids:
+                        continue
+                    seen_order_ids.add(ord_id)
+
                 ord_copy = dict(ord_item)
-                if acct_num and not ord_copy.get("account_number"):
+                mapped_acct = (
+                    account_url_to_num.get(ord_copy["account"].rstrip("/"))
+                    if isinstance(ord_copy.get("account"), str)
+                    else None
+                )
+                if mapped_acct:
+                    ord_copy["account_number"] = mapped_acct
+                elif acct_num and not ord_copy.get("account_number"):
                     ord_copy["account_number"] = acct_num
+
+                if not ord_copy.get("symbol"):
+                    resolved_sym = _resolve_instrument_symbol(
+                        rh, ord_copy.get("instrument"), instrument_cache
+                    )
+                    if resolved_sym:
+                        ord_copy["symbol"] = resolved_sym
                 orders.append(ord_copy)
+
+        if include_options and hasattr(rh.orders, "get_all_option_orders"):
+            try:
+                acct_opt_orders = rh.orders.get_all_option_orders(account_number=acct_num) or []
+            except Exception:
+                acct_opt_orders = []
+            for opt_item in acct_opt_orders:
+                if not isinstance(opt_item, dict):
+                    continue
+                state = str(opt_item.get("state") or "").strip().lower()
+                if state and state not in _COMPLETED_ORDER_STATES:
+                    continue
+                opt_id = str(opt_item.get("id") or "").strip()
+                if opt_id:
+                    if opt_id in seen_option_order_ids:
+                        continue
+                    seen_option_order_ids.add(opt_id)
+                opt_copy = dict(opt_item)
+                mapped_acct = (
+                    account_url_to_num.get(opt_copy["account"].rstrip("/"))
+                    if isinstance(opt_copy.get("account"), str)
+                    else None
+                )
+                if mapped_acct:
+                    opt_copy["account_number"] = mapped_acct
+                elif acct_num and not opt_copy.get("account_number"):
+                    opt_copy["account_number"] = acct_num
+                option_orders.append(opt_copy)
 
     # Fallback if get_open_stock_positions returned empty for single-account legacy mocks
     legacy_holdings: dict[str, Any] = {}
@@ -168,18 +250,33 @@ def fetch_robin_stocks_bundle(
         for d in raw_divs:
             if not isinstance(d, dict):
                 continue
+            d_state = str(d.get("state") or "").strip().lower()
+            if d_state in _VOID_DIVIDEND_STATES:
+                continue
             d_copy = dict(d)
             if not d_copy.get("account_number") and isinstance(d_copy.get("account"), str):
                 mapped = account_url_to_num.get(d_copy["account"].rstrip("/"))
                 if mapped:
                     d_copy["account_number"] = mapped
+            if not d_copy.get("symbol"):
+                resolved_sym = _resolve_instrument_symbol(
+                    rh, d_copy.get("instrument"), instrument_cache
+                )
+                if resolved_sym:
+                    d_copy["symbol"] = resolved_sym
             dividends.append(d_copy)
+
+    if max_orders is not None:
+        orders = orders[:max_orders]
+    if max_dividends is not None:
+        dividends = dividends[:max_dividends]
 
     payload: dict[str, Any] = {
         "accounts": accounts,
         "portfolio": portfolio_profile if isinstance(portfolio_profile, dict) else {},
-        "orders": orders[:400],
-        "dividends": dividends[:200],
+        "orders": orders,
+        "option_orders": option_orders,
+        "dividends": dividends,
     }
     if positions:
         payload["positions"] = positions

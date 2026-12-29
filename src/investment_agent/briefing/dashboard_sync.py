@@ -34,6 +34,7 @@ from investment_agent.strategy import (
 
 if TYPE_CHECKING:
     from investment_agent.knowledge.models import KnowledgeContext
+    from investment_agent.tax.models import RobinhoodTaxReport
 
 
 class DashboardWebhookConfig(BaseModel):
@@ -70,6 +71,7 @@ class DashboardPayload(BaseModel):
     accounts: list[list[Any]] = Field(default_factory=list)
     holdings: list[list[Any]] = Field(default_factory=list)
     strategy_blocks: dict[str, list[list[Any]]] = Field(default_factory=dict)
+    tax_blocks: dict[str, list[list[Any]]] = Field(default_factory=dict)
 
 
 def _to_float(val: Decimal | float | int | None, *, ndigits: int = 4) -> float | str:
@@ -659,6 +661,222 @@ def _build_strategy_blocks(
     }
 
 
+def _build_tax_blocks(tax_report: RobinhoodTaxReport | None) -> dict[str, list[list[Any]]]:
+    actions_rows: list[list[Any]] = [["优先级", "代码", "行动建议", "预计影响($)", "执行详情"]]
+    harvest_rows: list[list[Any]] = [
+        [
+            "优先级",
+            "账户",
+            "代码",
+            "禁止资产",
+            "数量",
+            "现价",
+            "市值($)",
+            "浮亏($)",
+            "浮亏(%)",
+            "期限",
+            "预计省税($)",
+            "洗售风险",
+            "Fidelity持仓",
+            "安全回补日",
+            "替代/备注",
+        ]
+    ]
+    lt_rows: list[list[Any]] = [
+        [
+            "账户",
+            "代码",
+            "买入日",
+            "满1年转长期日",
+            "剩余天数",
+            "数量",
+            "成本($)",
+            "现值($)",
+            "浮盈($)",
+            "预计省税差($)",
+        ]
+    ]
+    sell_rows: list[list[Any]] = [
+        [
+            "卖出日期",
+            "账户",
+            "代码",
+            "数量",
+            "卖出均价",
+            "毛额($)",
+            "费用($)",
+            "净卖出额($)",
+            "匹配成本($)",
+            "已实现盈亏($)",
+            "短期盈亏($)",
+            "长期盈亏($)",
+            "持有期限",
+            "成本状态",
+            "洗售",
+            "洗售备注",
+        ]
+    ]
+    symbol_rows: list[list[Any]] = [
+        [
+            "代码",
+            "卖出笔数",
+            "卖出股数",
+            "净卖出额($)",
+            "匹配成本($)",
+            "短期盈亏($)",
+            "长期盈亏($)",
+            "已实现盈亏($)",
+            "未匹配额($)",
+            "洗售笔数",
+        ]
+    ]
+    option_rows: list[list[Any]] = [
+        [
+            "合约",
+            "标的",
+            "方向",
+            "开仓日",
+            "平仓/到期日",
+            "原因",
+            "张数",
+            "开仓权利金($)",
+            "平仓权利金($)",
+            "已实现盈亏($)",
+            "备注",
+        ]
+    ]
+    drift_rows: list[list[Any]] = [
+        ["账户", "代码", "FIFO剩余股数", "快照股数", "差异股数", "说明"]
+    ]
+    if tax_report is not None:
+        for act in tax_report.actions:
+            actions_rows.append(
+                [
+                    act.priority.value,
+                    act.code,
+                    act.title,
+                    _to_float(act.impact_usd, ndigits=2),
+                    act.detail,
+                ]
+            )
+        for cand in tax_report.harvest_candidates:
+            note_parts = [cand.wash_sale_risk_reason or cand.suggested_replacement]
+            if cand.cross_rh_held_accounts:
+                note_parts.append(f"RH他户重叠:{','.join(cand.cross_rh_held_accounts)}")
+            note_text = " | ".join(p for p in note_parts if p)
+            harvest_rows.append(
+                [
+                    cand.priority_label,
+                    cand.account_name,
+                    cand.symbol,
+                    "是" if cand.is_prohibited else "否",
+                    _to_float(cand.quantity, ndigits=6),
+                    _to_float(cand.market_price, ndigits=4),
+                    _to_float(cand.market_value_usd, ndigits=2),
+                    _to_float(cand.unrealized_loss_usd, ndigits=2),
+                    _pct_to_ratio(cand.unrealized_loss_pct),
+                    cand.estimated_holding_term.value,
+                    _to_float(cand.estimated_tax_saving_usd, ndigits=2),
+                    "是" if cand.wash_sale_risk else "否",
+                    "是" if cand.cross_broker_held_in_fidelity else "否",
+                    cand.safe_rebuy_after.isoformat(),
+                    note_text,
+                ]
+            )
+        for lot in tax_report.approaching_long_term_lots:
+            lt_rows.append(
+                [
+                    lot.account_name,
+                    lot.symbol,
+                    lot.acquired_date.isoformat(),
+                    lot.becomes_long_term_on.isoformat(),
+                    lot.days_remaining,
+                    _to_float(lot.quantity, ndigits=6),
+                    _to_float(lot.cost_basis_usd, ndigits=2),
+                    _to_float(lot.current_value_usd, ndigits=2),
+                    _to_float(lot.unrealized_gain_usd, ndigits=2),
+                    _to_float(lot.estimated_rate_savings_usd, ndigits=2),
+                ]
+            )
+        for sym_sum in tax_report.symbol_summaries:
+            symbol_rows.append(
+                [
+                    sym_sum.symbol,
+                    sym_sum.sell_count,
+                    _to_float(sym_sum.total_quantity_sold, ndigits=6),
+                    _to_float(sym_sum.net_proceeds_usd, ndigits=2),
+                    _to_float(sym_sum.matched_cost_basis_usd, ndigits=2),
+                    _to_float(sym_sum.short_term_gain_loss_usd, ndigits=2),
+                    _to_float(sym_sum.long_term_gain_loss_usd, ndigits=2),
+                    _to_float(sym_sum.total_realized_gain_loss_usd, ndigits=2),
+                    _to_float(sym_sum.unmatched_proceeds_usd, ndigits=2),
+                    sym_sum.wash_sale_count,
+                ]
+            )
+        for sale in tax_report.realized_sales:
+            ws_label = (
+                "是(IRA永久)"
+                if sale.wash_sale_ira_permanent
+                else ("疑似" if sale.wash_sale_suspected else "否")
+            )
+            sell_rows.append(
+                [
+                    sale.tx_date.isoformat(),
+                    sale.account_name,
+                    sale.symbol or "UNKNOWN",
+                    _to_float(sale.quantity, ndigits=6),
+                    _to_float(sale.sell_price, ndigits=4),
+                    _to_float(sale.gross_proceeds_usd, ndigits=2),
+                    _to_float(sale.fees_usd, ndigits=2),
+                    _to_float(sale.net_proceeds_usd, ndigits=2),
+                    _to_float(sale.cost_basis_usd, ndigits=2),
+                    _to_float(sale.realized_gain_loss_usd, ndigits=2),
+                    _to_float(sale.short_term_gain_loss_usd, ndigits=2),
+                    _to_float(sale.long_term_gain_loss_usd, ndigits=2),
+                    sale.holding_term.value,
+                    sale.basis_status.value,
+                    ws_label,
+                    sale.wash_sale_note,
+                ]
+            )
+        for opt in tax_report.option_realized_records:
+            option_rows.append(
+                [
+                    opt.contract,
+                    opt.underlying,
+                    opt.position_side,
+                    opt.open_date.isoformat(),
+                    opt.close_date.isoformat(),
+                    "到期归零" if opt.close_reason == "expired" else "平仓",
+                    _to_float(opt.quantity, ndigits=4),
+                    _to_float(opt.open_premium_usd, ndigits=2),
+                    _to_float(opt.close_premium_usd, ndigits=2),
+                    _to_float(opt.realized_gain_loss_usd, ndigits=2),
+                    opt.note,
+                ]
+            )
+        for drift in tax_report.fifo_position_drifts:
+            drift_rows.append(
+                [
+                    drift.account_name,
+                    drift.symbol,
+                    _to_float(drift.fifo_qty, ndigits=6),
+                    _to_float(drift.snapshot_qty, ndigits=6),
+                    _to_float(drift.delta_qty, ndigits=6),
+                    drift.note,
+                ]
+            )
+    return {
+        "actions": actions_rows,
+        "harvest_candidates": harvest_rows,
+        "approaching_lt": lt_rows,
+        "symbol_summaries": symbol_rows,
+        "ytd_sells": sell_rows,
+        "options": option_rows,
+        "fifo_drifts": drift_rows,
+    }
+
+
 def build_dashboard_payload(
     snapshot: PortfolioSnapshot,
     pdi_result: PDIRunResult,
@@ -673,6 +891,7 @@ def build_dashboard_payload(
     knowledge_context: KnowledgeContext | None = None,
     decision_snapshot: PortfolioSnapshot | None = None,
     index_valuations: list[IndexValuationSnapshot] | None = None,
+    tax_report: RobinhoodTaxReport | None = None,
     generated_at: datetime | None = None,
 ) -> DashboardPayload:
     """Build deterministic Google Sheets dashboard payload from evaluated portfolio outputs."""
@@ -915,6 +1134,138 @@ def build_dashboard_payload(
         ["goal_baseline_return_pct", 0.075, "基准预期年化", "ratio"],
     ]
 
+    if tax_report is not None:
+        tax_data_status = "待补齐(暂估)" if tax_report.has_incomplete_data else "完整"
+        overview.extend(
+            [
+                ["tax_year", tax_report.tax_year, "税务年度", ""],
+                ["tax_days_left", tax_report.days_left_in_tax_year, "距年底天数", "days"],
+                ["tax_ytd_sell_count", tax_report.ytd_sell_count, "RH本年应税卖出笔数", ""],
+                [
+                    "tax_ytd_sell_proceeds_usd",
+                    _to_float(tax_report.ytd_net_proceeds_usd, ndigits=2),
+                    "RH本年净卖出额",
+                    "USD",
+                ],
+                [
+                    "tax_ytd_matched_cost_basis_usd",
+                    _to_float(tax_report.ytd_matched_cost_basis_usd, ndigits=2),
+                    "RH已匹配成本",
+                    "USD",
+                ],
+                [
+                    "tax_basis_coverage_pct",
+                    _pct_to_ratio(tax_report.basis_coverage_pct),
+                    "成本覆盖率",
+                    "ratio",
+                ],
+                [
+                    "tax_stock_net_realized_usd",
+                    _to_float(tax_report.stock_net_realized_gain_loss_usd, ndigits=2),
+                    "股票已实现净盈亏",
+                    "USD",
+                ],
+                [
+                    "tax_option_count",
+                    tax_report.option_closed_count + tax_report.option_expired_count,
+                    "期权平仓/到期笔数",
+                    "",
+                ],
+                [
+                    "tax_option_realized_usd",
+                    _to_float(tax_report.option_realized_gain_loss_usd, ndigits=2),
+                    "期权已实现盈亏",
+                    "USD",
+                ],
+                [
+                    "tax_realized_st_usd",
+                    _to_float(tax_report.realized_st_gain_loss_usd, ndigits=2),
+                    "已实现短期盈亏",
+                    "USD",
+                ],
+                [
+                    "tax_realized_lt_usd",
+                    _to_float(tax_report.realized_lt_gain_loss_usd, ndigits=2),
+                    "已实现长期盈亏",
+                    "USD",
+                ],
+                [
+                    "tax_raw_net_realized_usd",
+                    _to_float(tax_report.raw_net_realized_gain_loss_usd, ndigits=2),
+                    "调整前已实现净盈亏",
+                    "USD",
+                ],
+                [
+                    "tax_net_realized_usd",
+                    _to_float(tax_report.net_realized_gain_loss_usd, ndigits=2),
+                    "已实现净盈亏(保守口径)",
+                    "USD",
+                ],
+                ["tax_wash_sale_count", tax_report.wash_sale_count, "疑似洗售笔数", ""],
+                [
+                    "tax_wash_disallowed_usd",
+                    _to_float(tax_report.wash_sale_disallowed_loss_usd, ndigits=2),
+                    "洗售剔除亏损额",
+                    "USD",
+                ],
+                [
+                    "tax_est_owed_usd",
+                    _to_float(tax_report.estimated_tax_owed_usd, ndigits=2),
+                    "预计税负",
+                    "USD",
+                ],
+                [
+                    "tax_harvest_target_3k_usd",
+                    _to_float(tax_report.loss_harvest_target_for_max_3k_usd, ndigits=2),
+                    "满额$3K建议收割目标",
+                    "USD",
+                ],
+                [
+                    "tax_unrealized_loss_pool_usd",
+                    _to_float(tax_report.total_unrealized_losses_usd, ndigits=2),
+                    "可收割浮亏池",
+                    "USD",
+                ],
+                [
+                    "tax_prohibited_loss_pool_usd",
+                    _to_float(tax_report.prohibited_unrealized_losses_usd, ndigits=2),
+                    "禁止资产浮亏池",
+                    "USD",
+                ],
+                [
+                    "tax_max_potential_saving_usd",
+                    _to_float(tax_report.max_potential_tax_saving_usd, ndigits=2),
+                    "最大可省税额",
+                    "USD",
+                ],
+                [
+                    "tax_st_rate_pct",
+                    _pct_to_ratio(tax_report.short_term_tax_rate_pct),
+                    "假设短期税率",
+                    "ratio",
+                ],
+                [
+                    "tax_lt_rate_pct",
+                    _pct_to_ratio(tax_report.long_term_tax_rate_pct),
+                    "假设长期税率",
+                    "ratio",
+                ],
+                [
+                    "tax_carryforward_usd",
+                    _to_float(tax_report.prior_year_loss_carryforward_usd, ndigits=2),
+                    "上期结转亏损",
+                    "USD",
+                ],
+                [
+                    "tax_top_action",
+                    tax_report.actions[0].title if tax_report.actions else "",
+                    "首要省税行动",
+                    "",
+                ],
+                ["tax_data_status", tax_data_status, "税务数据完整度", ""],
+            ]
+        )
+
     history_nlv_rows = _build_history_nlv_rows(
         snapshot=snapshot,
         tradable_snapshot=tradable_snapshot,
@@ -937,6 +1288,7 @@ def build_dashboard_payload(
         knowledge_context=knowledge_context,
         index_valuations=index_valuations,
     )
+    tax_blocks = _build_tax_blocks(tax_report)
 
     return DashboardPayload(
         generated_at=now_ts.isoformat(),
@@ -946,6 +1298,7 @@ def build_dashboard_payload(
         accounts=accounts,
         holdings=holdings,
         strategy_blocks=strategy_blocks,
+        tax_blocks=tax_blocks,
     )
 
 

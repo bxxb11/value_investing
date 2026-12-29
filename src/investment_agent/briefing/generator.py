@@ -43,6 +43,7 @@ from investment_agent.strategy import (
 
 if TYPE_CHECKING:
     from investment_agent.knowledge.models import KnowledgeContext
+    from investment_agent.tax.models import RobinhoodTaxReport
 
 
 class BriefingDocument(BaseModel):
@@ -1118,6 +1119,280 @@ def _render_dashboard_cta_html(dashboard_url: str | None) -> str:
     )
 
 
+def _render_tax_saving_html(tax_report: RobinhoodTaxReport | None) -> str:
+    """Render 1-line calm summary (Jan-Oct) or full tax-saving card when triggered."""
+    if tax_report is None:
+        return ""
+
+    def _signed_fmt(val: Decimal) -> str:
+        sign = "+" if val > 0 else ("-" if val < 0 else "")
+        return f"{sign}${abs(val):,.2f}"
+
+    # Smart noise reduction: 1-line summary when no notable tax event or year-end window
+    if not tax_report.should_expand_in_email:
+        opt_cnt = tax_report.option_closed_count + tax_report.option_expired_count
+        opt_txt = f" + 期权 {opt_cnt} 笔" if opt_cnt > 0 else ""
+        return (
+            '<div style="background:#FFFFFF;border:1px solid #E2E8F0;border-left:4px solid #0F766E;'
+            'border-radius:8px;padding:9px 14px;margin:12px 0;font-size:12px;color:#334155;">'
+            f'🧾 <strong>{tax_report.tax_year} RH 税务巡检</strong>：'
+            f'卖出 {tax_report.ytd_sell_count} 笔（{_fmt_usd(tax_report.ytd_net_proceeds_usd)}'
+            f'{opt_txt}） · 已实现净盈亏 '
+            f'<strong>{escape(_signed_fmt(tax_report.net_realized_gain_loss_usd))}</strong> · '
+            f'可收割浮亏池 {_fmt_usd(tax_report.total_unrealized_losses_usd)}'
+            ' <span style="color:#64748B;">（详情见 Tax_Saving Tab）</span>'
+            '</div>'
+        )
+
+    days_left = tax_report.days_left_in_tax_year
+    if days_left <= 14:
+        badge_bg, badge_fg = "#FEE2E2", "#991B1B"
+        badge_txt = f"距年底 {days_left} 天"
+    elif days_left <= 60:
+        badge_bg, badge_fg = "#FEF3C7", "#92400E"
+        badge_txt = f"距年底 {days_left} 天"
+    else:
+        badge_bg, badge_fg = "#DBEAFE", "#1E40AF"
+        badge_txt = "事件触发展开"
+
+    accent = "#DC2626" if (tax_report.wash_sale_count > 0 or days_left <= 14) else "#0F766E"
+
+    if tax_report.has_incomplete_data:
+        net_gl_str = f"{_signed_fmt(tax_report.net_realized_gain_loss_usd)}*"
+        net_gl_sub = f"成本覆盖 {tax_report.basis_coverage_pct}%"
+        net_gl_color = "#92400E"
+        tax_owed_val = "待补齐(暂估)"
+    else:
+        net_gl_str = _signed_fmt(tax_report.net_realized_gain_loss_usd)
+        net_gl_sub = (
+            f"ST {_signed_fmt(tax_report.realized_st_gain_loss_usd)} · "
+            f"LT {_signed_fmt(tax_report.realized_lt_gain_loss_usd)}"
+        )
+        net_gl_color = "#166534" if tax_report.net_realized_gain_loss_usd <= 0 else "#B91C1C"
+        tax_owed_val = _fmt_usd(tax_report.estimated_tax_owed_usd)
+
+    alert_html = ""
+    if tax_report.has_incomplete_data or tax_report.wash_sale_count > 0:
+        notes: list[str] = []
+        if tax_report.has_incomplete_data:
+            notes.append(
+                f"数据待补齐（成本覆盖率 {tax_report.basis_coverage_pct}%）："
+                "请运行 sync-robinhood 修复缺少 symbol 或漏同步的应税账户流水。"
+            )
+        if tax_report.wash_sale_count > 0:
+            ira_tag = (
+                f"（含 {tax_report.wash_sale_ira_permanent_count} 笔 IRA 永久失效风险）"
+                if tax_report.wash_sale_ira_permanent_count > 0
+                else ""
+            )
+            notes.append(
+                f"疑似洗售 {tax_report.wash_sale_count} 笔{ira_tag}，"
+                f"保守已剔除抵扣 {_fmt_usd(tax_report.wash_sale_disallowed_loss_usd)}"
+                f"（原始净盈亏 {_signed_fmt(tax_report.raw_net_realized_gain_loss_usd)}）。"
+            )
+        alert_html = (
+            '<div style="background:#FFFBEB;border:1px solid #FDE68A;border-left:3px solid #D97706;'
+            'border-radius:6px;padding:7px 10px;margin:8px 0;font-size:11px;color:#92400E;'
+            'line-height:1.45;">'
+            f'{"<br>".join(escape(n) for n in notes)}</div>'
+        )
+
+    sym_strip_html = ""
+    if tax_report.symbol_summaries:
+        top_syms = [
+            f"{s.symbol}({_fmt_usd(s.net_proceeds_usd)})"
+            for s in tax_report.symbol_summaries[:5]
+            if s.symbol != "UNKNOWN"
+        ]
+        if top_syms:
+            sym_strip_html = (
+                '<div style="margin-top:6px;font-size:11px;color:#475569;">'
+                f'<strong>主要卖出标的：</strong>{escape(" · ".join(top_syms))}</div>'
+            )
+
+    paired_html = ""
+    if tax_report.paired_tax_plan is not None:
+        plan = tax_report.paired_tax_plan
+        paired_html = (
+            '<div style="background:#F0FDFA;border:1px solid #99F6E4;border-radius:6px;'
+            'padding:7px 10px;margin:8px 0;font-size:11px;color:#115E59;line-height:1.45;">'
+            f'💡 <strong>一体化配对方案</strong>：{escape(plan.summary)}'
+            f'（综合省税约 {_fmt_usd(plan.net_estimated_tax_saving_usd)}）</div>'
+        )
+
+    action_items_html = ""
+    if tax_report.actions:
+        li_rows: list[str] = []
+        for act in tax_report.actions[:4]:
+            if act.priority.value == "HIGH":
+                p_bg, p_fg = "#FEE2E2", "#991B1B"
+            elif act.priority.value == "MEDIUM":
+                p_bg, p_fg = "#FEF3C7", "#92400E"
+            else:
+                p_bg, p_fg = "#E2E8F0", "#334155"
+            imp = f" · 约 {_fmt_usd(act.impact_usd)}" if act.impact_usd is not None else ""
+            li_rows.append(
+                '<li style="margin:4px 0;line-height:1.4;">'
+                f'<span style="background:{p_bg};color:{p_fg};font-size:10px;font-weight:700;'
+                f'padding:1px 5px;border-radius:4px;">{escape(act.priority.value)}</span> '
+                f'<strong>{escape(act.title)}</strong>'
+                f'<span style="color:#0F766E;font-weight:600;">{escape(imp)}</span><br>'
+                f'<span style="color:#64748B;font-size:11px;">{escape(act.detail)}</span></li>'
+            )
+        action_items_html = (
+            '<div style="margin-top:8px;">'
+            '<div style="font-size:12px;font-weight:700;color:#334155;margin-bottom:3px;">'
+            '省税行动清单：</div>'
+            f'<ul style="margin:0;padding-left:16px;font-size:12px;color:#0F172A;">'
+            f'{"".join(li_rows)}</ul></div>'
+        )
+
+    harvest_table_html = ""
+    show_harvest = bool(
+        tax_report.harvest_candidates
+        and (
+            tax_report.loss_harvest_needed_to_break_even_usd > 0
+            or tax_report.remaining_3k_deduction_headroom_usd > 0
+            or tax_report.prohibited_unrealized_losses_usd < 0
+        )
+    )
+    if show_harvest:
+        h_rows: list[str] = []
+        for cand in tax_report.harvest_candidates[:5]:
+            role_tag = (
+                "禁止资产"
+                if cand.is_prohibited
+                else ("Core" if cand.is_core_etf else "卫星")
+            )
+            if cand.wash_sale_risk:
+                note = "近30天有买入/洗售"
+            elif cand.cross_rh_held_accounts:
+                note = "RH他户重叠(防DRIP)"
+            elif cand.cross_broker_held_in_fidelity:
+                note = "Fidelity有持仓"
+            else:
+                note = "可评估"
+            h_rows.append(
+                '<tr style="border-bottom:1px solid #F1F5F9;">'
+                f'<td style="padding:4px;font-size:11px;font-weight:700;color:#0F172A;">'
+                f'{escape(cand.symbol)}</td>'
+                f'<td style="padding:4px;font-size:10px;color:#475569;">{escape(role_tag)}</td>'
+                f'<td style="padding:4px;font-size:11px;color:#B91C1C;text-align:right;">'
+                f'-${abs(cand.unrealized_loss_usd):,.0f}</td>'
+                f'<td style="padding:4px;font-size:11px;color:#15803D;text-align:right;">'
+                f'${cand.estimated_tax_saving_usd:,.0f}</td>'
+                f'<td style="padding:4px;font-size:10px;color:#64748B;">{escape(note)}</td>'
+                '</tr>'
+            )
+        harvest_table_html = (
+            '<div style="margin-top:8px;padding-top:8px;border-top:1px solid #F1F5F9;">'
+            '<div style="font-size:11px;font-weight:700;color:#334155;margin-bottom:4px;">'
+            'Top 5 优先收割浮亏标的（Robinhood 应税账户）</div>'
+            '<table width="100%" cellpadding="0" cellspacing="0" border="0">'
+            '<thead><tr style="border-bottom:1px solid #E2E8F0;color:#64748B;font-size:10px;">'
+            '<th align="left" style="padding:3px 4px;">代码</th>'
+            '<th align="left" style="padding:3px 4px;">角色</th>'
+            '<th align="right" style="padding:3px 4px;">浮亏($)</th>'
+            '<th align="right" style="padding:3px 4px;">预计省税</th>'
+            '<th align="left" style="padding:3px 4px;">洗售/备注</th>'
+            '</tr></thead>'
+            f'<tbody>{"".join(h_rows)}</tbody></table></div>'
+        )
+
+    opt_cnt = tax_report.option_closed_count + tax_report.option_expired_count
+    sell_sub = f"{tax_report.ytd_sell_count} 笔" + (f" · 期权{opt_cnt}" if opt_cnt > 0 else "")
+
+    return (
+        f'<div style="background:#FFFFFF;border:1px solid #E2E8F0;border-left:4px solid {accent};'
+        'border-radius:10px;padding:14px 16px;margin:12px 0;">'
+        '<table width="100%" cellpadding="0" cellspacing="0" border="0"><tr>'
+        f'<td style="font-size:14px;font-weight:700;color:#0F172A;">'
+        f'🧾 Robinhood 年度税务与省税行动（{tax_report.tax_year} YTD）</td>'
+        f'<td align="right"><span style="background:{badge_bg};color:{badge_fg};font-size:10px;'
+        f'font-weight:700;padding:2px 8px;border-radius:999px;">{escape(badge_txt)}</span></td>'
+        '</tr></table>'
+        '<table width="100%" cellpadding="6" cellspacing="0" border="0" '
+        'style="background:#F8FAFC;border-radius:8px;text-align:center;margin-top:8px;"><tr>'
+        f'<td style="width:25%;font-size:10px;color:#64748B;">本年卖出<br>'
+        f'<strong style="font-size:12px;color:#0F172A;">{_fmt_usd(tax_report.ytd_net_proceeds_usd)}'
+        f'</strong><br>{escape(sell_sub)}</td>'
+        f'<td style="width:25%;font-size:10px;color:#64748B;">已实现净盈亏<br>'
+        f'<strong style="font-size:12px;color:{net_gl_color};">{escape(net_gl_str)}</strong><br>'
+        f'<span style="font-size:9px;">{escape(net_gl_sub)}</span></td>'
+        f'<td style="width:25%;font-size:10px;color:#64748B;">预计税负 / 可省<br>'
+        '<strong style="font-size:12px;color:#0F172A;">'
+        f'{escape(tax_owed_val)}</strong><br>'
+        '<span style="color:#15803D;">'
+        f'省 {_fmt_usd(tax_report.max_potential_tax_saving_usd)}</span></td>'
+        f'<td style="width:25%;font-size:10px;color:#64748B;">可收割浮亏池<br>'
+        f'<strong style="font-size:12px;color:#B91C1C;">'
+        f'{_fmt_usd(tax_report.total_unrealized_losses_usd)}</strong><br>'
+        '<span style="font-size:9px;">'
+        f'禁止资产 {_fmt_usd(tax_report.prohibited_unrealized_losses_usd)}</span></td>'
+        '</tr></table>'
+        f'{sym_strip_html}'
+        f'{alert_html}'
+        f'{paired_html}'
+        f'{action_items_html}'
+        f'{harvest_table_html}'
+        '<div style="margin-top:8px;font-size:10px;color:#94A3B8;">'
+        '※ 基于 FIFO 批次与加州综合税率估算（洗售保守已剔除抵扣），仅供参考；'
+        '报税请以券商年度 Form 1099-B 为准。'
+        '</div></div>'
+    )
+
+
+def _build_tax_saving_text(tax_report: RobinhoodTaxReport | None) -> list[str]:
+    if tax_report is None:
+        return []
+    if not tax_report.should_expand_in_email:
+        return [
+            "",
+            (
+                f"Robinhood {tax_report.tax_year} 税务巡检：卖出 {tax_report.ytd_sell_count} 笔 / "
+                f"净额 {_fmt_usd(tax_report.ytd_net_proceeds_usd)} | "
+                f"净盈亏 {_fmt_usd(tax_report.net_realized_gain_loss_usd)} | "
+                f"浮亏池 {_fmt_usd(tax_report.total_unrealized_losses_usd)}"
+            ),
+        ]
+    days_left = tax_report.days_left_in_tax_year
+    st_txt = _fmt_usd(tax_report.realized_st_gain_loss_usd)
+    lt_txt = _fmt_usd(tax_report.realized_lt_gain_loss_usd)
+    tax_str = (
+        f"待补齐(暂估 {_fmt_usd(tax_report.estimated_tax_owed_usd)})"
+        if tax_report.has_incomplete_data
+        else _fmt_usd(tax_report.estimated_tax_owed_usd)
+    )
+    lines = [
+        "",
+        f"Robinhood 年度税务与省税行动（{tax_report.tax_year} YTD · 距年底 {days_left} 天）：",
+        (
+            f"- 本年卖出: {tax_report.ytd_sell_count} 笔 / "
+            f"净额 {_fmt_usd(tax_report.ytd_net_proceeds_usd)} "
+            f"| 成本覆盖: {tax_report.basis_coverage_pct}%"
+        ),
+        (
+            f"- 已实现净盈亏(洗售调整后): {_fmt_usd(tax_report.net_realized_gain_loss_usd)} "
+            f"(ST {st_txt} / LT {lt_txt})"
+        ),
+        (
+            f"- 预计税负: {tax_str} | "
+            f"最大可省税额: {_fmt_usd(tax_report.max_potential_tax_saving_usd)} | "
+            f"可收割浮亏池: {_fmt_usd(tax_report.total_unrealized_losses_usd)}"
+        ),
+    ]
+    if tax_report.wash_sale_count > 0:
+        lines.append(
+            f"- 疑似洗售: {tax_report.wash_sale_count} 笔 "
+            f"(保守已剔除抵扣 {_fmt_usd(tax_report.wash_sale_disallowed_loss_usd)})"
+        )
+    if tax_report.paired_tax_plan is not None:
+        lines.append(f"- 一体化配对方案: {tax_report.paired_tax_plan.summary}")
+    for act in tax_report.actions[:4]:
+        lines.append(f"  * [{act.priority.value}] {act.title}: {act.detail}")
+    return lines
+
+
 def generate_daily_briefing(
     snapshot: PortfolioSnapshot,
     pdi_result: PDIRunResult,
@@ -1133,6 +1408,7 @@ def generate_daily_briefing(
     decision_snapshot: PortfolioSnapshot | None = None,
     index_valuations: list[IndexValuationSnapshot] | None = None,
     dashboard_url: str | None = None,
+    tax_report: RobinhoodTaxReport | None = None,
 ) -> BriefingDocument:
     """Render a 30-second Chinese executive daily briefing with smart 3-tier escalation."""
     safe_dashboard_url = _sanitize_dashboard_url(dashboard_url)
@@ -1387,6 +1663,15 @@ def generate_daily_briefing(
 
     accounts_html = _render_accounts_breakdown_html(snapshot)
     triggers_html = _render_review_triggers_html(knowledge_context)
+    tax_html = _render_tax_saving_html(tax_report)
+    countdown_days = constitution.tax_profile.year_end_countdown_days
+    tax_urgent_top = bool(
+        tax_report is not None
+        and 0 <= tax_report.days_left_in_tax_year <= countdown_days
+        and any(a.priority.value == "HIGH" for a in tax_report.actions)
+    )
+    tax_top_html = tax_html if tax_urgent_top else ""
+    tax_bottom_html = "" if tax_urgent_top else tax_html
     shield_html = _render_shield_html(effective_shield)
     index_val_html = _render_index_valuations_html(index_valuations)
     core_html = _render_core_holdings_html(
@@ -1415,12 +1700,14 @@ def generate_daily_briefing(
         f'{accounts_html}'
         f'{p1_alerts_html}'
         f'{triggers_html}'
+        f'{tax_top_html}'
         f'{shield_html}'
         f'{index_val_html}'
         f'{core_html}'
         f'{overrides_html}'
         f'{knowledge_notes_html}'
         f'{dca_html}'
+        f'{tax_bottom_html}'
         f'{reminders_html}'
         '<div style="text-align:center;font-size:11px;color:#94A3B8;margin-top:14px;">'
         'Personal Investment Agent · RECOMMEND_ONLY（不自动下单，所有操作需人工复核）'
@@ -1514,6 +1801,8 @@ def generate_daily_briefing(
         text_lines.append("待复评决策提醒：")
         for d in pending_deferred[:5]:
             text_lines.append(f"- {d.symbol}: {d.reminder_condition}")
+
+    text_lines.extend(_build_tax_saving_text(tax_report))
 
     text_lines.append("")
     text_lines.append(f"纪律提醒：{discipline_note}")

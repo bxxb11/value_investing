@@ -448,25 +448,39 @@ def normalize_robinhood_payload(
             continue
 
         acct = _ensure_account(_first_present(row, "account_number", "account_id", "account"))
+        executions = row.get("executions")
+        last_exec = (
+            executions[-1]
+            if isinstance(executions, list) and executions and isinstance(executions[-1], dict)
+            else None
+        )
         raw_date = _first_present(
             row,
             "tx_date",
             "activity_date",
             "executed_at",
+            "last_transaction_at",
             "paid_at",
             "payable_date",
             "updated_at",
             "created_at",
             "date",
         )
+        if raw_date is None and last_exec is not None:
+            raw_date = last_exec.get("timestamp")
         tx_date = _to_date(raw_date, default=snapshot_ts.date())
         if tx_date is None:
             continue
 
-        settle_date = _to_date(_first_present(row, "settle_date", "settlement_date"))
-        symbol = normalize_symbol(
-            str(_first_present(row, "symbol", "ticker", "instrument_symbol") or "")
-        )
+        raw_settle = _first_present(row, "settle_date", "settlement_date")
+        if raw_settle is None and last_exec is not None:
+            raw_settle = last_exec.get("settlement_date")
+        settle_date = _to_date(raw_settle)
+
+        raw_symbol = _first_present(row, "symbol", "ticker", "instrument_symbol")
+        if raw_symbol is None and isinstance(row.get("instrument"), dict):
+            raw_symbol = row["instrument"].get("symbol")
+        symbol = normalize_symbol(str(raw_symbol) if raw_symbol is not None else None)
         raw_kind = str(
             _first_present(row, "tx_type", "side", "trans_code", "type", "direction") or ""
         )
@@ -489,6 +503,8 @@ def normalize_robinhood_payload(
         tx_type = _map_live_tx_type(raw_kind, description, net_amount)
         if tx_type == TransactionType.BUY and net_amount > Decimal("0"):
             net_amount = -abs(net_amount)
+        elif tx_type == TransactionType.SELL and net_amount < Decimal("0"):
+            net_amount = abs(net_amount)
 
         broker_tx_id_raw = _first_present(row, "broker_tx_id", "transaction_id", "order_id", "id")
         broker_tx_id = str(broker_tx_id_raw).strip() if broker_tx_id_raw else None
@@ -537,5 +553,179 @@ def normalize_robinhood_payload(
                 source=source,
             )
         )
+
+    # 5. Normalize Option Orders (zero DB schema change: encode OPT:BTO/STO/BTC/STC in description)
+    raw_option_orders = payload.get("option_orders")
+    if isinstance(raw_option_orders, list):
+        for opt_row in raw_option_orders:
+            if not isinstance(opt_row, dict):
+                continue
+            opt_state = str(_first_present(opt_row, "state", "status") or "").strip().lower()
+            if opt_state and opt_state not in _COMPLETED_ORDER_STATES:
+                continue
+
+            acct = _ensure_account(
+                _first_present(opt_row, "account_number", "account_id", "account")
+            )
+            opt_date = _to_date(
+                _first_present(
+                    opt_row,
+                    "tx_date",
+                    "updated_at",
+                    "created_at",
+                    "executed_at",
+                    "date",
+                ),
+                default=snapshot_ts.date(),
+            )
+            if opt_date is None:
+                continue
+
+            legs = opt_row.get("legs")
+            leg_list = [lg for lg in legs if isinstance(lg, dict)] if isinstance(legs, list) else []
+            if not leg_list:
+                continue
+
+            order_id_raw = _first_present(opt_row, "id", "order_id", "broker_tx_id")
+            order_id = str(order_id_raw).strip() if order_id_raw else None
+            order_chain_sym = normalize_symbol(
+                str(_first_present(opt_row, "chain_symbol", "symbol", "ticker") or "")
+            )
+            order_qty = _to_decimal(
+                _first_present(opt_row, "processed_quantity", "quantity")
+            )
+            order_price = _to_decimal(_first_present(opt_row, "price", "average_price"))
+            order_premium = _to_decimal(_first_present(opt_row, "processed_premium"))
+            order_direction = str(opt_row.get("direction") or "").strip().lower()
+
+            for leg_idx, leg in enumerate(leg_list):
+                side = str(leg.get("side") or "").strip().lower()
+                pos_eff = str(leg.get("position_effect") or "").strip().lower()
+                if side == "buy" and pos_eff == "open":
+                    opt_code, tx_type = "BTO", TransactionType.BUY
+                elif side == "sell" and pos_eff == "open":
+                    opt_code, tx_type = "STO", TransactionType.SELL
+                elif side == "buy" and pos_eff == "close":
+                    opt_code, tx_type = "BTC", TransactionType.BUY
+                elif side == "sell" and pos_eff == "close":
+                    opt_code, tx_type = "STC", TransactionType.SELL
+                else:
+                    continue
+
+                leg_execs = leg.get("executions")
+                leg_exec = (
+                    leg_execs[-1]
+                    if isinstance(leg_execs, list)
+                    and leg_execs
+                    and isinstance(leg_execs[-1], dict)
+                    else None
+                )
+                leg_date = (
+                    _to_date(leg_exec.get("timestamp"), default=opt_date)
+                    if leg_exec is not None
+                    else opt_date
+                )
+                leg_settle = (
+                    _to_date(leg_exec.get("settlement_date")) if leg_exec is not None else None
+                )
+                leg_qty = (
+                    _to_decimal(_first_present(leg_exec, "quantity"))
+                    if leg_exec is not None
+                    else None
+                ) or _to_decimal(leg.get("ratio_quantity")) or order_qty or Decimal("0")
+                if len(leg_list) == 1 and order_qty is not None and order_qty > Decimal("0"):
+                    leg_qty = order_qty
+                if leg_qty <= Decimal("0"):
+                    continue
+
+                leg_price = (
+                    _to_decimal(leg_exec.get("price")) if leg_exec is not None else None
+                ) or order_price or Decimal("0")
+
+                if (
+                    len(leg_list) == 1
+                    and order_premium is not None
+                    and order_premium > Decimal("0")
+                ):
+                    gross_amt = order_premium.quantize(Decimal("0.0001"))
+                else:
+                    gross_amt = (leg_qty * leg_price * Decimal("100")).quantize(Decimal("0.0001"))
+
+                if tx_type == TransactionType.BUY or (
+                    len(leg_list) == 1 and order_direction == "debit"
+                ):
+                    net_amount = -abs(gross_amt)
+                else:
+                    net_amount = abs(gross_amt)
+
+                exp_str = str(
+                    _first_present(leg, "expiration_date")
+                    or opt_row.get("expiration_date")
+                    or ""
+                ).strip()[:10]
+                strike_dec = _to_decimal(_first_present(leg, "strike_price", "strike"))
+                if strike_dec is None:
+                    strike_dec = _to_decimal(opt_row.get("strike_price"))
+                cp_raw = str(
+                    _first_present(leg, "option_type", "type")
+                    or opt_row.get("option_type")
+                    or ""
+                ).strip().lower()
+                cp_char = "C" if cp_raw.startswith("c") else ("P" if cp_raw.startswith("p") else "")
+
+                sym_base = order_chain_sym or "OPT"
+                if exp_str and strike_dec is not None and cp_char:
+                    strike_norm = f"{strike_dec.normalize():f}"
+                    contract_sym = f"{sym_base} {exp_str} {strike_norm}{cp_char}"
+                else:
+                    contract_sym = f"{sym_base} OPT"
+
+                broker_tx_id = (
+                    (f"{order_id}:leg{leg_idx}" if len(leg_list) > 1 else order_id)
+                    if order_id
+                    else None
+                )
+                dedup_key = (
+                    acct.account_id,
+                    (leg_date or opt_date).isoformat(),
+                    tx_type.value,
+                    contract_sym,
+                    str(leg_qty),
+                    str(leg_price),
+                    str(net_amount),
+                )
+                occ_idx = occurrence_counter[dedup_key]
+                occurrence_counter[dedup_key] += 1
+                fingerprint = build_transaction_fingerprint(
+                    broker=Broker.ROBINHOOD.value,
+                    account_id=acct.account_id,
+                    tx_date=leg_date or opt_date,
+                    tx_type=tx_type.value,
+                    symbol=contract_sym,
+                    quantity=leg_qty,
+                    price=leg_price,
+                    net_amount=net_amount,
+                    broker_tx_id=broker_tx_id,
+                    occurrence_index=occ_idx,
+                )
+                transactions.append(
+                    Transaction(
+                        fingerprint=fingerprint,
+                        account_id=acct.account_id,
+                        broker=Broker.ROBINHOOD,
+                        broker_tx_id=broker_tx_id,
+                        tx_date=leg_date or opt_date,
+                        settle_date=leg_settle,
+                        symbol=contract_sym,
+                        tx_type=tx_type,
+                        quantity=leg_qty,
+                        price=leg_price,
+                        fees=Decimal("0"),
+                        net_amount=net_amount,
+                        currency=str(opt_row.get("currency") or "USD").upper(),
+                        description=f"OPT:{opt_code} {contract_sym}",
+                        source=source,
+                    )
+                )
 
     return list(accounts_map.values()), positions, cash_balances, transactions
