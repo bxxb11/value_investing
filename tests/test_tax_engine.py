@@ -794,3 +794,132 @@ def test_email_compact_mode_and_auto_expand_triggers() -> None:
     assert rep_recent.should_expand_in_email is True
     doc_expanded = generate_daily_briefing(snap_june, pdi_res, constitution, tax_report=rep_recent)
     assert "Robinhood 年度税务与省税行动" in doc_expanded.html_body
+
+
+def test_evaluate_tax_switch_and_cli(capsys) -> None:
+    import json
+
+    from investment_agent.tax import HoldingTerm, evaluate_tax_switch
+
+    constitution = load_constitution(Path("config/investment_constitution.yaml"))
+
+    # 1. CA LT 33% gain: low alpha (1.0% < 1.45% hurdle) -> HOLD_TAX_DRAG_TOO_HIGH
+    res_hold = evaluate_tax_switch(
+        sell_symbol="MCD",
+        buy_symbol="NVDA",
+        expected_annual_alpha_pct=Decimal("1.0"),
+        constitution=constitution,
+        quantity=Decimal("50"),
+        current_price=Decimal("300"),
+        avg_cost=Decimal("150"),
+        holding_term=HoldingTerm.LONG_TERM,
+    )
+    assert res_hold.verdict == "HOLD_TAX_DRAG_TOO_HIGH"
+    assert res_hold.estimated_tax_bill_usd > Decimal("0")
+    assert res_hold.exact_after_tax_breakeven_alpha_pct > Decimal("1.0")
+
+    # 2. CA LT 33% gain: high alpha -> SWITCH_WORTHWHILE
+    res_go = evaluate_tax_switch(
+        sell_symbol="MCD",
+        buy_symbol="NVDA",
+        expected_annual_alpha_pct=Decimal("12.0"),
+        constitution=constitution,
+        quantity=Decimal("50"),
+        current_price=Decimal("300"),
+        avg_cost=Decimal("150"),
+        holding_term=HoldingTerm.LONG_TERM,
+    )
+    assert res_go.verdict == "SWITCH_WORTHWHILE"
+    assert res_go.net_advantage_usd > Decimal("0")
+
+    # 3. CA ST 46% gain inferred from tx history with approaching-LT warning
+    txs_near_lt = [
+        _mk_tx(
+            "b_near",
+            tx_date=date(2026, 1, 10),
+            tx_type=TransactionType.BUY,
+            symbol="AAPL",
+            quantity=Decimal("10"),
+            price=Decimal("150"),
+        )
+    ]
+    res_st = evaluate_tax_switch(
+        sell_symbol="AAPL",
+        buy_symbol="MSFT",
+        expected_annual_alpha_pct=Decimal("4.0"),
+        constitution=constitution,
+        transactions=txs_near_lt,
+        quantity=Decimal("10"),
+        current_price=Decimal("220"),
+        avg_cost=Decimal("150"),
+        as_of_date=date(2026, 12, 20),
+    )
+    assert res_st.holding_term == HoldingTerm.SHORT_TERM
+    assert res_st.applicable_tax_rate_pct == constitution.tax_profile.short_term_tax_rate_pct
+    assert any("临近长期优惠税率" in w for w in res_st.warnings)
+
+    # 4. Unrealized loss -> TLH_BONUS_SWITCH with negative tax bill (credit) + wash-sale warning
+    res_loss = evaluate_tax_switch(
+        sell_symbol="INTC",
+        buy_symbol="VOO",
+        expected_annual_alpha_pct=Decimal("1.0"),
+        constitution=constitution,
+        quantity=Decimal("100"),
+        current_price=Decimal("20"),
+        avg_cost=Decimal("40"),
+        holding_term=HoldingTerm.LONG_TERM,
+    )
+    assert res_loss.verdict == "TLH_BONUS_SWITCH"
+    assert res_loss.estimated_tax_bill_usd < Decimal("0")
+    assert any("洗售" in w for w in res_loss.warnings)
+
+    # 5. CLI tax-switch-check (markdown & json)
+    rc_md = cli_main(
+        [
+            "tax-switch-check",
+            "--sell",
+            "MCD",
+            "--buy",
+            "NVDA",
+            "--alpha",
+            "5",
+            "--price",
+            "300",
+            "--avg-cost",
+            "150",
+            "--qty",
+            "50",
+            "--holding-term",
+            "long_term",
+        ]
+    )
+    assert rc_md == 0
+    out_md = capsys.readouterr().out
+    assert "加州 Taxable 税后换股测算" in out_md
+    assert "MCD → NVDA" in out_md
+
+    rc_json = cli_main(
+        [
+            "tax-switch-check",
+            "--sell",
+            "INTC",
+            "--buy",
+            "VOO",
+            "--alpha",
+            "1",
+            "--price",
+            "20",
+            "--avg-cost",
+            "40",
+            "--qty",
+            "100",
+            "--holding-term",
+            "long_term",
+            "--format",
+            "json",
+        ]
+    )
+    assert rc_json == 0
+    out_json = json.loads(capsys.readouterr().out)
+    assert out_json["verdict"] == "TLH_BONUS_SWITCH"
+

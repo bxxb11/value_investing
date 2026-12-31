@@ -101,9 +101,11 @@ def build_knowledge_context(
                 )
 
     dossiers = store.load_dossiers()
+    industries = {track.slug: track for track in store.load_industries()}
     return KnowledgeContext(
         active_overrides=active_overrides,
         woken_overrides=woken_overrides,
         review_triggers=triggers,
         dossier_summaries=dossiers,
+        industry_tracks=industries,
     )

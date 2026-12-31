@@ -257,3 +257,46 @@ def format_tax_report_markdown(report: RobinhoodTaxReport) -> str:
         ]
     )
     return "\n".join(lines)
+
+
+def format_tax_switch_markdown(result) -> str:
+    """Render TaxSwitchAnalysis as concise Chinese Markdown."""
+    verdict_badge = {
+        "SWITCH_WORTHWHILE": "✅ 税后划算（可考虑置换）",
+        "HOLD_TAX_DRAG_TOO_HIGH": "🛑 税后不划算，拦截换手（建议继续持有）",
+        "TLH_BONUS_SWITCH": "💎 浮亏顺带节税（无税负门槛，注意洗售）",
+    }.get(result.verdict, result.verdict)
+    lines = [
+        f"# 加州 Taxable 税后换股测算：{result.sell_symbol} → {result.buy_symbol}",
+        "",
+        f"- **裁决**：**{verdict_badge}**",
+        f"- **说明**：{result.rationale}",
+        "",
+        "| 测算项 | 数值 |",
+        "| :--- | ---: |",
+        f"| 卖出数量 / 现价 / 成本 | {result.quantity_to_sell} / "
+        f"{_usd(result.current_price)} / {_usd(result.cost_basis_per_share)} |",
+        f"| 卖出总额 / 未实现盈亏 | {_usd(result.gross_proceeds_usd)} / "
+        f"{_signed_usd(result.unrealized_gain_loss_usd)} |",
+        f"| 适用期限 / 税率 | {result.holding_term.value} / {result.applicable_tax_rate_pct}% |",
+        f"| 预计税单（负值为抵税额度） | {_signed_usd(result.estimated_tax_bill_usd)} |",
+        f"| 税后可再投资本金 | {_usd(result.net_reinvestable_usd)} |",
+        f"| 本金即时税损占比 | {result.tax_drag_pct}% |",
+        f"| 评估周期 / 原标的基准年化 | {result.horizon_years} 年 / "
+        f"{result.baseline_old_return_pct}% |",
+        f"| {result.horizon_years}Y 本金回本年化门槛 | "
+        f"+{result.capital_recovery_annual_hurdle_pct}%/年 |",
+        f"| 精确税后打平超额门槛 | +{result.exact_after_tax_breakeven_alpha_pct}%/年 |",
+        f"| 输入预期年化超额 | +{result.expected_annual_alpha_pct}%/年 |",
+        f"| {result.horizon_years}Y 持有税后终值 | {_usd(result.hold_terminal_after_tax_usd)} |",
+        f"| {result.horizon_years}Y 换股税后终值 | "
+        f"{_usd(result.switch_terminal_after_tax_usd)} |",
+        f"| 税后净优势 | {_signed_usd(result.net_advantage_usd)} |",
+    ]
+    if result.warnings:
+        lines.append("")
+        lines.append("### 税务提醒")
+        for w in result.warnings:
+            lines.append(f"- ⚠️ {w}")
+    return "\n".join(lines)
+

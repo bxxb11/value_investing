@@ -183,10 +183,17 @@ class AllocationStrategyConfig(BaseModel):
 
 
 class EngineCalibrationConfig(BaseModel):
-    """Minimalist calibration thresholds for deterministic engines (PRD v1.6)."""
+    """Minimalist calibration thresholds for deterministic engines (PRD v1.6–v1.8)."""
 
     max_dossier_age_days: int = Field(default=120, ge=1, le=365)
     max_override_ttl_days: int = Field(default=180, ge=1, le=365)
+    winner_soft_cap_pct: Decimal = Field(default=Decimal("25"), ge=Decimal("15"), le=Decimal("50"))
+    satellite_initial_target_min_pct: Decimal = Field(default=Decimal("5"), gt=Decimal("0"))
+    satellite_initial_target_max_pct: Decimal = Field(default=Decimal("7"), gt=Decimal("0"))
+    starter_min_5y_irr_pct: Decimal = Field(default=Decimal("10"), ge=Decimal("0"))
+    trim_max_5y_irr_spread_over_rf_pct: Decimal = Field(default=Decimal("2"), ge=Decimal("0"))
+    default_risk_free_rate_pct: Decimal = Field(default=Decimal("4.25"), ge=Decimal("0"))
+    tax_switch_horizon_years: int = Field(default=3, ge=1, le=10)
 
 
 class TaxProfileConfig(BaseModel):

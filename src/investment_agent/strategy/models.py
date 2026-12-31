@@ -43,29 +43,65 @@ class BenchmarkDrawdownSnapshot(BaseModel):
 
 
 class IndexValuationSnapshot(BaseModel):
-    """Display-only broad index TTM P/E & historical percentile snapshot (e.g. Danjuan)."""
+    """Display-only broad index/ETF valuation & historical percentile snapshot (PRD v1.8)."""
 
     index_code: str
     etf_symbol: str
     name: str
+    valuation_method: str = "pe_percentile"  # "pe_percentile" | "dividend_yield_percentile"
+    current_price: Decimal | None = None
     pe_ttm: Decimal | None = None
     pe_percentile_pct: Decimal | None = None
     pb: Decimal | None = None
     pb_percentile_pct: Decimal | None = None
+    dividend_yield_ttm_pct: Decimal | None = None
+    dividend_yield_percentile_pct: Decimal | None = None
+    cheap_upper_price: Decimal | None = None
+    fair_mid_price: Decimal | None = None
+    expensive_lower_price: Decimal | None = None
+    display_only: bool = True
     as_of_date: str | None = None
     source: str = "danjuan"
     fetch_error: str | None = None
 
     @property
+    def effective_percentile_pct(self) -> Decimal | None:
+        """Return lower-is-cheaper valuation percentile across PE or inverted dividend yield."""
+        if self.pe_percentile_pct is not None:
+            return self.pe_percentile_pct
+        if self.dividend_yield_percentile_pct is not None:
+            return (Decimal("100") - self.dividend_yield_percentile_pct).quantize(Decimal("0.1"))
+        return None
+
+    @property
     def temperature_zone(self) -> str:
-        """Return 3-tier temperature label based on PE percentile (<30% / 30-70% / >70%)."""
-        if self.pe_percentile_pct is None:
+        """Return 3-tier temperature label based on effective percentile (<30% / 30-70% / >70%)."""
+        eff = self.effective_percentile_pct
+        if eff is None:
             return "未知"
-        if self.pe_percentile_pct < Decimal("30"):
+        if eff < Decimal("30"):
             return "偏低"
-        if self.pe_percentile_pct <= Decimal("70"):
+        if eff <= Decimal("70"):
             return "适中"
         return "偏高"
+
+    @property
+    def compact_price_band(self) -> str:
+        """Return compact display-only price band string when derived thresholds are available."""
+        if (
+            self.cheap_upper_price is None
+            and self.fair_mid_price is None
+            and self.expensive_lower_price is None
+        ):
+            return ""
+        parts: list[str] = []
+        if self.cheap_upper_price is not None:
+            parts.append(f"低估<${self.cheap_upper_price:.0f}")
+        if self.fair_mid_price is not None:
+            parts.append(f"合理${self.fair_mid_price:.0f}")
+        if self.expensive_lower_price is not None:
+            parts.append(f"偏贵>${self.expensive_lower_price:.0f}")
+        return " | ".join(parts)
 
 
 class DCARoutingLine(BaseModel):

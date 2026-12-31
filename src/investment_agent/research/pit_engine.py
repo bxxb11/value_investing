@@ -5,6 +5,7 @@ from __future__ import annotations
 import csv
 import io
 import math
+import time
 from datetime import date, timedelta
 from decimal import ROUND_HALF_UP, Decimal
 from typing import Any
@@ -152,12 +153,12 @@ def _extract_pit_quarterly_flow(
             dur_days = (end_dt - start_dt).days
             if 60 <= dur_days <= 115:
                 prev = direct_q.get(end_dt)
-                if prev is None or filed_dt > prev[0]:
+                if prev is None or filed_dt < prev[0]:
                     direct_q[end_dt] = (filed_dt, val)
             elif 120 <= dur_days <= 395:
                 grp = ytd_by_start.setdefault(start_dt, {})
                 prev_ytd = grp.get(end_dt)
-                if prev_ytd is None or filed_dt > prev_ytd[0]:
+                if prev_ytd is None or filed_dt < prev_ytd[0]:
                     grp[end_dt] = (filed_dt, val)
 
     result: dict[date, tuple[date, Decimal]] = dict(direct_q)
@@ -206,9 +207,9 @@ def _extract_pit_instant_or_period_series(
                 continue
             if filed_dt > as_of:
                 continue
-            # Prefer standalone quarter or instant over annual average when both exist
+            # Keep earliest filing <= as_of to avoid pairing old periods with later prices
             prev = series.get(end_dt)
-            if prev is None or filed_dt > prev[0]:
+            if prev is None or filed_dt < prev[0]:
                 series[end_dt] = (filed_dt, val)
     return series
 
@@ -312,7 +313,7 @@ def _evaluate_metric_percentile(
     per_share_base: Decimal | None,
     window_start_quarter: str | None,
 ) -> MetricPercentileResult:
-    """Evaluate dynamic-window percentile, confidence tier, hysteresis, and 30% buy-zone price."""
+    """Evaluate dynamic-window percentile, confidence tier, hysteresis, and 4-band prices."""
     valid_hist = [v for v in historical_values if v > Decimal("0")]
     n_quarters = len(valid_hist)
 
@@ -331,7 +332,12 @@ def _evaluate_metric_percentile(
     confidence: str = "HIGH" if n_quarters >= 12 else "LOW"
     median_val = _quantile_value(valid_hist, 0.50)
     mean_val = _q2(sum(valid_hist, Decimal("0")) / Decimal(n_quarters))
+    p20 = _quantile_value(valid_hist, 0.20)
     p30 = _quantile_value(valid_hist, 0.30)
+    p45 = _quantile_value(valid_hist, 0.45)
+    p65 = _quantile_value(valid_hist, 0.65)
+    p85 = _quantile_value(valid_hist, 0.85)
+    p90 = _quantile_value(valid_hist, 0.90)
     discount_vs_mean = (
         _q2(((current_value - mean_val) / mean_val) * Decimal("100"))
         if mean_val and mean_val > Decimal("0")
@@ -339,15 +345,16 @@ def _evaluate_metric_percentile(
     )
     near_boundary = Decimal("28") <= pct <= Decimal("32")
 
-    buy_zone_price: Decimal | None = None
-    if (
-        confidence == "HIGH"
-        and p30 is not None
-        and p30 > Decimal("0")
-        and per_share_base is not None
-        and per_share_base > Decimal("0")
-    ):
-        buy_zone_price = _q2(p30 * per_share_base)
+    def _band_price(mult: Decimal | None) -> Decimal | None:
+        if (
+            confidence == "HIGH"
+            and mult is not None
+            and mult > Decimal("0")
+            and per_share_base is not None
+            and per_share_base > Decimal("0")
+        ):
+            return _q2(mult * per_share_base)
+        return None
 
     note = ""
     if confidence == "LOW":
@@ -365,11 +372,58 @@ def _evaluate_metric_percentile(
         near_boundary=near_boundary,
         median_value=median_val,
         mean_value=mean_val,
+        p20_multiple=p20,
         p30_multiple=p30,
+        p45_multiple=p45,
+        p65_multiple=p65,
+        p85_multiple=p85,
+        p90_multiple=p90,
         discount_vs_mean_pct=discount_vs_mean,
-        buy_zone_price_30pct=buy_zone_price,
+        deep_buy_low_price=_band_price(p20),
+        buy_zone_price_30pct=_band_price(p30),
+        starter_buy_high_price=_band_price(p45),
+        fair_value_mid_price=_band_price(median_val),
+        fair_value_high_price=_band_price(p65),
+        trim_zone_low_price=_band_price(p85),
+        trim_zone_high_price=_band_price(p90),
         note=note,
     )
+
+
+def _estimate_5y_irr_pct(
+    anchor: MetricPercentileResult,
+    guidance: GuidanceAndEstimateMetrics,
+    shareholder: ShareholderReturnMetrics,
+) -> tuple[Decimal | None, str]:
+    """Estimate deterministic 5Y annualized implied return from growth + yield + reversion."""
+    if anchor.current_value is None or anchor.current_value <= Decimal("0"):
+        return None, "缺少正值主判锚倍数，无法测算 5Y 隐含回报。"
+
+    reversion_pct = 0.0
+    parts: list[str] = []
+    if anchor.median_value is not None and anchor.median_value > Decimal("0"):
+        raw_rev = ((float(anchor.median_value) / float(anchor.current_value)) ** 0.2 - 1.0) * 100.0
+        reversion_pct = max(-15.0, min(15.0, raw_rev))
+        parts.append(f"5Y回归中枢 {reversion_pct:+.2f}%/年")
+    else:
+        parts.append("缺中位数倍数(回归=0%)")
+
+    if guidance.implied_eps_growth_pct is not None:
+        growth_pct = max(-10.0, min(15.0, float(guidance.implied_eps_growth_pct)))
+        parts.append(f"隐含EPS增速 {growth_pct:+.2f}%/年")
+    else:
+        growth_pct = 5.0
+        parts.append("缺EPS增速(保守假设+5.00%/年)")
+
+    if shareholder.net_shareholder_yield_pct is not None:
+        sh_yield_pct = max(-5.0, min(8.0, float(shareholder.net_shareholder_yield_pct)))
+        parts.append(f"净股东回报率 {sh_yield_pct:+.2f}%/年")
+    else:
+        sh_yield_pct = 0.0
+        parts.append("缺净股东回报率(0%)")
+
+    irr = _q2(Decimal(str(growth_pct + sh_yield_pct + reversion_pct)))
+    return irr, f"基于 {anchor.metric}：{' + '.join(parts)}"
 
 
 def fetch_fred_dgs10(
@@ -420,25 +474,33 @@ def fetch_yfinance_research_inputs(
     price_history: dict[date, Decimal] = {}
     current_price: Decimal | None = None
 
-    try:
-        start_dt = as_of - timedelta(days=365 * 11)
-        end_dt = as_of + timedelta(days=2)
-        hist = ticker.history(start=start_dt.isoformat(), end=end_dt.isoformat(), auto_adjust=False)
-        if hist is not None and not hist.empty:
-            for ts, row in hist.iterrows():
-                dt = ts.date()
-                if dt > as_of:
-                    continue
-                close_val = row.get("Close")
-                if close_val is not None and not math.isnan(float(close_val)):
-                    dec = _q2(Decimal(str(float(close_val))))
-                    if dec is not None and dec > Decimal("0"):
-                        price_history[dt] = dec
-            if price_history:
-                latest_dt = max(price_history.keys())
-                current_price = price_history[latest_dt]
-    except Exception:
-        pass
+    start_dt = as_of - timedelta(days=365 * 11)
+    end_dt = as_of + timedelta(days=2)
+    for attempt in range(2):
+        try:
+            hist = ticker.history(
+                start=start_dt.isoformat(),
+                end=end_dt.isoformat(),
+                auto_adjust=False,
+            )
+            if hist is not None and not hist.empty:
+                for ts, row in hist.iterrows():
+                    dt = ts.date()
+                    if dt > as_of:
+                        continue
+                    close_val = row.get("Close")
+                    if close_val is not None and not math.isnan(float(close_val)):
+                        dec = _q2(Decimal(str(float(close_val))))
+                        if dec is not None and dec > Decimal("0"):
+                            price_history[dt] = dec
+                if price_history:
+                    latest_dt = max(price_history.keys())
+                    current_price = price_history[latest_dt]
+                    break
+        except Exception:
+            pass
+        if attempt == 0 and not price_history:
+            time.sleep(1.0)
 
     guidance = GuidanceAndEstimateMetrics()
     try:
@@ -790,8 +852,23 @@ def build_research_pack_from_payloads(
         else None
     )
     cyclical_peak = bool(op_margin_pct_rank is not None and op_margin_pct_rank >= Decimal("80"))
-    latest_roe = list(roe_history.values())[-1] if roe_history else None
-    latest_roic = list(roic_history.values())[-1] if roic_history else None
+    latest_roe: Decimal | None = None
+    latest_roic: Decimal | None = None
+    latest_eq_negative = False
+    if latest_pt is not None:
+        l_eq = _lookup_nearest_prior(equity_s, latest_pt.fiscal_end)
+        l_debt = _lookup_nearest_prior(debt_s, latest_pt.fiscal_end) or Decimal("0")
+        l_cash = _lookup_nearest_prior(cash_s, latest_pt.fiscal_end) or Decimal("0")
+        if l_eq is not None and l_eq <= Decimal("0"):
+            latest_eq_negative = True
+            latest_roe = None
+        elif l_eq is not None and l_eq > Decimal("0") and latest_pt.ttm_net_income is not None:
+            latest_roe = _q2((latest_pt.ttm_net_income / l_eq) * Decimal("100"))
+        if l_eq is not None and latest_pt.ttm_operating_income is not None:
+            l_ic = l_eq + l_debt - l_cash
+            if l_ic > Decimal("0"):
+                l_nopat = latest_pt.ttm_operating_income * (Decimal("1") - _US_STATUTORY_TAX_RATE)
+                latest_roic = _q2((l_nopat / l_ic) * Decimal("100"))
 
     cap_note_parts: list[str] = []
     if latest_roic is not None:
@@ -799,6 +876,8 @@ def build_research_pack_from_payloads(
             cap_note_parts.append(f"高资本效率 (ROIC {latest_roic}%)")
         elif latest_roic < Decimal("10"):
             cap_note_parts.append(f"低资本回报警示 (ROIC {latest_roic}% < 10%)")
+    if latest_eq_negative:
+        cap_note_parts.append("净资产为负（大额回购/高杠杆，ROE 不适用，改看 ROIC）")
     if cyclical_peak:
         cap_note_parts.append(
             f"营业利润率处于 10Y 高位 ({op_margin_pct_rank}% 分位)，严防低 PE 周期顶"
@@ -928,12 +1007,26 @@ def build_research_pack_from_payloads(
             f"(利差 {spread_10y:+}pp)。"
         )
 
+    irr_anchor = (
+        p_fcf_res
+        if p_fcf_res.current_value and p_fcf_res.current_value > Decimal("0")
+        else (
+            p_true_fcf_res
+            if p_true_fcf_res.current_value and p_true_fcf_res.current_value > Decimal("0")
+            else ttm_pe_res
+        )
+    )
+    resolved_guidance = guidance_metrics or GuidanceAndEstimateMetrics()
+    est_5y_irr, irr_assump = _estimate_5y_irr_pct(irr_anchor, resolved_guidance, shareholder_return)
+
     absolute_sanity = AbsoluteSanityMetrics(
         risk_free_10y_yield_pct=risk_free_10y_yield_pct,
         earnings_yield_pct=ey_pct,
         fcf_yield_pct=fcf_y_pct,
         true_fcf_yield_pct=true_fcf_y_pct,
         spread_vs_10y_pct=spread_10y,
+        estimated_5y_irr_pct=est_5y_irr,
+        irr_assumptions=irr_assump,
         absolute_sanity_passed=abs_passed,
         note=abs_note,
     )
@@ -973,7 +1066,7 @@ def build_research_pack_from_payloads(
         p_true_fcf_valuation=p_true_fcf_res,
         capital_efficiency=capital_efficiency,
         shareholder_return=shareholder_return,
-        guidance_and_estimates=guidance_metrics or GuidanceAndEstimateMetrics(),
+        guidance_and_estimates=resolved_guidance,
         absolute_sanity=absolute_sanity,
         pit_history_quarters=len(pit_points),
         pit_recent_points=pit_points[-8:],
@@ -1047,6 +1140,37 @@ def format_research_pack_markdown(pack: ResearchPack) -> str:
     lines.extend(
         [
             "",
+            "### 四档动态窗口价格带（PRD v1.8，仅 HIGH 置信反推）",
+            "| 指标 | 深买 (P20–P30) | 合理建仓 (P30–P45) | 公允中枢 (P50–P65) | "
+            "泡沫止盈 (P85–P90) |",
+            "| :--- | :---: | :---: | :---: | :---: |",
+        ]
+    )
+    for m in (pack.ttm_pe_valuation, pack.p_fcf_valuation, pack.p_true_fcf_valuation):
+        deep_s = (
+            f"${m.deep_buy_low_price}–${m.buy_zone_price_30pct}"
+            if m.deep_buy_low_price is not None and m.buy_zone_price_30pct is not None
+            else "N/A"
+        )
+        start_s = (
+            f"${m.buy_zone_price_30pct}–${m.starter_buy_high_price}"
+            if m.buy_zone_price_30pct is not None and m.starter_buy_high_price is not None
+            else "N/A"
+        )
+        fair_s = (
+            f"${m.fair_value_mid_price}–${m.fair_value_high_price}"
+            if m.fair_value_mid_price is not None and m.fair_value_high_price is not None
+            else "N/A"
+        )
+        trim_s = (
+            f"${m.trim_zone_low_price}–${m.trim_zone_high_price}"
+            if m.trim_zone_low_price is not None and m.trim_zone_high_price is not None
+            else "N/A"
+        )
+        lines.append(f"| {m.metric} | {deep_s} | {start_s} | {fair_s} | {trim_s} |")
+    lines.extend(
+        [
+            "",
             f"- **Forward P/E**: `{ge.forward_pe}` | "
             f"**Forward EPS**: `{ge.forward_eps}` | "
             f"**Implied EPS Growth**: `{ge.implied_eps_growth_pct}%`",
@@ -1056,6 +1180,8 @@ def format_research_pack_markdown(pack: ResearchPack) -> str:
             f"周期顶警告=`{ce.cyclical_peak_warning}`)",
             f"- **10Y 美债机会成本**: {pack.absolute_sanity.note or 'N/A'} "
             f"(passed=`{pack.absolute_sanity.absolute_sanity_passed}`)",
+            f"- **5Y 隐含年化回报 (IRR)**: `{pack.absolute_sanity.estimated_5y_irr_pct}%` "
+            f"({pack.absolute_sanity.irr_assumptions})",
             "",
             "## 2. 业绩指引与预期趋势（铁律 2：绝不接失速飞刀）",
             f"- **EPS Revision Trend (30d)**: `{ge.eps_revision_trend}` | "

@@ -47,6 +47,7 @@ var STRATEGY_ANCHORS = {
   index_valuations: 20,
   shield_ladder: 26,
   alerts_and_triggers: 33,
+  satellite_watchlist: 50,
 };
 
 var THEME = {
@@ -255,7 +256,7 @@ function applyDashboardPayload_(payload) {
     var stSheet = getOrCreateSheet_(ss, TAB_NAMES.STRATEGY);
     stSheet.clearContents();
     stSheet.clearFormats();
-    ensureSheetSize_(stSheet, 60, 10);
+    ensureSheetSize_(stSheet, 75, 11);
 
     var blockOrder = [
       "bucket_summary",
@@ -263,6 +264,7 @@ function applyDashboardPayload_(payload) {
       "index_valuations",
       "shield_ladder",
       "alerts_and_triggers",
+      "satellite_watchlist",
     ];
     for (var i = 0; i < blockOrder.length; i++) {
       var key = blockOrder[i];
@@ -435,7 +437,10 @@ function formatAccountsSheet_(sheet, numRows) {
 }
 
 function formatHoldingsSheet_(sheet, numRows, numCols) {
-  var widths = [78, 95, 175, 88, 98, 82, 88, 88, 108, 108, 82, 82, 82, 155, 88, 72, 72, 260];
+  var widths = [
+    78, 95, 175, 88, 98, 82, 88, 88, 108, 108, 82, 82, 82, 155, 88, 72, 72, 260,
+    210, 220, 145,
+  ];
   for (var i = 0; i < Math.min(widths.length, numCols); i++) {
     sheet.setColumnWidth(i + 1, widths[i]);
   }
@@ -473,9 +478,30 @@ function formatHoldingsSheet_(sheet, numRows, numCols) {
       .setRanges([gateRange])
       .build(),
     SpreadsheetApp.newConditionalFormatRule()
+      .whenTextContains("GREEN_STARTER")
+      .setBackground("#ECFDF5")
+      .setFontColor("#047857")
+      .setBold(true)
+      .setRanges([gateRange])
+      .build(),
+    SpreadsheetApp.newConditionalFormatRule()
       .whenTextContains("YELLOW_ANTI_FOMO")
       .setBackground(THEME.AMBER_BG)
       .setFontColor(THEME.AMBER_FG)
+      .setBold(true)
+      .setRanges([gateRange])
+      .build(),
+    SpreadsheetApp.newConditionalFormatRule()
+      .whenTextContains("PROFIT_TAKE_TRIM")
+      .setBackground("#FFEDD5")
+      .setFontColor("#C2410C")
+      .setBold(true)
+      .setRanges([gateRange])
+      .build(),
+    SpreadsheetApp.newConditionalFormatRule()
+      .whenTextContains("EXIT_KILL_CRITERIA")
+      .setBackground(THEME.RED_BG)
+      .setFontColor(THEME.RED_FG)
       .setBold(true)
       .setRanges([gateRange])
       .build(),
@@ -540,6 +566,9 @@ function formatStrategyBlock_(sheet, key, startRow, numRows) {
     sheet.getRange(startRow + 1, 7, dataRows, 1).setNumberFormat("0.0%");
   } else if (key === "shield_ladder") {
     sheet.getRange(startRow + 1, 3, dataRows, 1).setNumberFormat("0.0%");
+  } else if (key === "satellite_watchlist") {
+    sheet.getRange(startRow + 1, 4, dataRows, 5).setNumberFormat("$#,##0.00");
+    sheet.getRange(startRow + 1, 9, dataRows, 1).setNumberFormat("0.0%");
   }
 }
 

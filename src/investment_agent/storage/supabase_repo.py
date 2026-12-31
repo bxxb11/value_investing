@@ -206,8 +206,11 @@ class SupabasePortfolioRepository:
             return
         gate_to_db_action = {
             "GREEN_BUY_ZONE": "Accumulate",
+            "GREEN_STARTER": "Accumulate",
             "YELLOW_ANTI_FOMO": "Hold",
+            "PROFIT_TAKE_TRIM": "Trim",
             "GRAY_DATA_MISSING": "Hold",
+            "EXIT_KILL_CRITERIA": "Exit / Review",
             "CIRCUIT_BREAKER_HOLD": "Exit / Review",
         }
         rows = []

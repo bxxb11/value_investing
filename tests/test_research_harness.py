@@ -314,3 +314,268 @@ research_signal: "GREEN_BUY_ZONE"
 def test_cli_validate_dossiers_on_repo_knowledge() -> None:
     rc = cli_main(["validate-dossiers", "--knowledge-dir", "knowledge"])
     assert rc == 0
+
+
+def test_research_pack_four_bands_and_5y_irr() -> None:
+    facts, prices = _make_synthetic_xbrl_and_prices(num_quarters=20)
+    latest_dt = max(prices.keys())
+    pack = build_research_pack_from_payloads(
+        "TEST",
+        facts,
+        as_of=latest_dt,
+        price_history=prices,
+        window_start="2021-Q4",
+        current_price=Decimal("80.00"),
+    )
+    pfcf = pack.p_fcf_valuation
+    assert pfcf.percentile_confidence == "HIGH"
+    assert pfcf.deep_buy_low_price is not None
+    assert pfcf.buy_zone_price_30pct is not None
+    assert pfcf.starter_buy_high_price is not None
+    assert pfcf.fair_value_high_price is not None
+    assert pfcf.trim_zone_low_price is not None
+    assert pfcf.trim_zone_high_price is not None
+    assert (
+        pfcf.deep_buy_low_price
+        <= pfcf.buy_zone_price_30pct
+        <= pfcf.starter_buy_high_price
+        <= pfcf.fair_value_high_price
+        <= pfcf.trim_zone_low_price
+        <= pfcf.trim_zone_high_price
+    )
+    assert pack.absolute_sanity.estimated_5y_irr_pct is not None
+    md = format_research_pack_markdown(pack)
+    assert "四档动态窗口价格带" in md
+    assert "5Y 隐含年化回报 (IRR)" in md
+
+
+def test_industry_pulse_regimes_offline() -> None:
+    from investment_agent.research.industry_pulse import (
+        build_industry_pulse,
+        format_industry_pulse_markdown,
+    )
+
+    def _closes(start: float, end: float, n: int = 260) -> list[float]:
+        step = (end - start) / max(1, n - 1)
+        return [start + step * i for i in range(n)]
+
+    # 1. STRUCTURAL_TAILWIND
+    def _tailwind_fetcher(*_args, **_kwargs):
+        return {
+            "etf_symbol": "SMH",
+            "benchmark_symbol": "VOO",
+            "etf_closes": _closes(100.0, 140.0),
+            "benchmark_closes": _closes(100.0, 115.0),
+            "etf_info": {"forwardPE": 25.0},
+            "peers": [
+                {
+                    "ticker": "NVDA",
+                    "info": {
+                        "marketCap": 3e12,
+                        "revenueGrowth": 0.45,
+                        "grossMargins": 0.72,
+                        "operatingMargins": 0.60,
+                        "returnOnEquity": 0.90,
+                        "forwardPE": 28.0,
+                    },
+                    "eps_revision_trend": "UP",
+                }
+            ],
+        }
+
+    rep_tw = build_industry_pulse("SMH", ["NVDA"], data_fetcher=_tailwind_fetcher)
+    assert rep_tw.suggested_trend_regime == "STRUCTURAL_TAILWIND"
+    assert rep_tw.consensus_pulse == "BROAD_UPGRADE"
+    md = format_industry_pulse_markdown(rep_tw)
+    assert "STRUCTURAL_TAILWIND" in md
+    assert "纯参考" in md
+
+    # 2. PEAK_OVERHEATED
+    def _peak_fetcher(*_args, **_kwargs):
+        data = _tailwind_fetcher()
+        data["etf_closes"] = _closes(100.0, 180.0)
+        data["peers"][0]["info"]["forwardPE"] = 45.0
+        return data
+
+    rep_pk = build_industry_pulse("SMH", ["NVDA"], data_fetcher=_peak_fetcher)
+    assert rep_pk.suggested_trend_regime == "PEAK_OVERHEATED"
+
+    # 3. STRUCTURAL_HEADWIND
+    def _headwind_fetcher(*_args, **_kwargs):
+        data = _tailwind_fetcher()
+        data["etf_closes"] = _closes(100.0, 85.0)
+        data["peers"][0]["info"]["revenueGrowth"] = -0.08
+        data["peers"][0]["eps_revision_trend"] = "DOWN"
+        return data
+
+    rep_hw = build_industry_pulse("XRT", ["KSS"], data_fetcher=_headwind_fetcher)
+    assert rep_hw.suggested_trend_regime == "STRUCTURAL_HEADWIND"
+    assert rep_hw.consensus_pulse == "BROAD_DOWNGRADE"
+
+    # 4. CYCLICAL_BOTTOMING (drawdown >= 15% with UP revisions)
+    def _bottom_fetcher(*_args, **_kwargs):
+        closes = [100.0] * 100 + [120.0] * 50 + [95.0] * 110
+        data = _tailwind_fetcher()
+        data["etf_closes"] = closes
+        data["peers"][0]["info"]["revenueGrowth"] = 0.03
+        data["peers"][0]["info"]["forwardPE"] = 18.0
+        data["peers"][0]["eps_revision_trend"] = "UP"
+        return data
+
+    rep_bt = build_industry_pulse("SOXX", ["TXN"], data_fetcher=_bottom_fetcher)
+    assert rep_bt.suggested_trend_regime == "CYCLICAL_BOTTOMING"
+
+
+def test_validate_dossiers_warnings_price_bands_and_industries(
+    tmp_path: Path, capsys
+) -> None:
+    import json
+
+    dossiers_dir = tmp_path / "dossiers"
+    industries_dir = tmp_path / "industries"
+    dossiers_dir.mkdir(parents=True)
+    industries_dir.mkdir(parents=True)
+
+    # Valid dossier missing industry_slug -> warning only (exit code 0)
+    (dossiers_dir / "MCD.md").write_text(
+        """---
+ticker: "MCD"
+asset_track: "SATELLITE_STOCK"
+status: "healthy"
+last_reviewed: "2026-12-20"
+valid_until: "2027-03-20"
+percentile_confidence: "HIGH"
+deep_buy_low_price: 230.0
+buy_zone_price: 260.0
+starter_buy_price: 290.0
+fair_value_mid_price: 310.0
+fair_value_high_price: 330.0
+trim_zone_price: 380.0
+research_signal: "GREEN_STARTER"
+---
+# MCD
+""",
+        encoding="utf-8",
+    )
+    rc_ok = cli_main(["validate-dossiers", "--knowledge-dir", str(tmp_path)])
+    assert rc_ok == 0
+    out_ok = json.loads(capsys.readouterr().out)
+    assert out_ok["status"] == "VALID"
+    assert out_ok["errors"] == {}
+    assert "MCD.md" in out_ok["warnings"]
+
+    # Non-monotonic price bands -> blocking error
+    (dossiers_dir / "BADBAND.md").write_text(
+        """---
+ticker: "BADBAND"
+asset_track: "SATELLITE_STOCK"
+status: "healthy"
+last_reviewed: "2026-12-20"
+valid_until: "2027-03-20"
+percentile_confidence: "HIGH"
+buy_zone_price: 300.0
+starter_buy_price: 250.0
+research_signal: "YELLOW_ANTI_FOMO"
+---
+# BADBAND
+""",
+        encoding="utf-8",
+    )
+    store = KnowledgeStore(tmp_path)
+    errs, warns = store.validate_all_dossiers_with_warnings()
+    assert "BADBAND.md" in errs
+    assert any("顺序非法" in e for e in errs["BADBAND.md"])
+    assert "MCD.md" in warns
+
+    # Invalid industry file -> validate-dossiers exits 1
+    (dossiers_dir / "BADBAND.md").unlink()
+    (industries_dir / "bad-ind.md").write_text(
+        """---
+slug: "bad-ind"
+name: "Bad Industry"
+status: "active"
+trend_regime: "TO_THE_MOON"
+---
+""",
+        encoding="utf-8",
+    )
+    rc_ind_err = cli_main(["validate-dossiers", "--knowledge-dir", str(tmp_path)])
+    assert rc_ind_err == 1
+    out_err = json.loads(capsys.readouterr().out)
+    assert out_err["status"] == "INVALID"
+    assert "bad-ind.md" in out_err["industry_errors"]
+
+
+def test_pit_engine_ignores_later_comparative_refilings() -> None:
+    facts, prices = _make_synthetic_xbrl_and_prices(num_quarters=20, start_year=2021)
+    # Pick an older quarter (e.g. index 8: 2023-03-31, originally filed 2023-05-05)
+    target_end = "2023-03-31"
+    target_start = (date(2023, 3, 31) - timedelta(days=89)).isoformat()
+    orig_filed = date(2023, 5, 5)
+    refi_filed = date(2025, 5, 5)
+    # Make price on comparative refiling date drastically higher (3x)
+    prices[orig_filed] = Decimal("80.00")
+    prices[refi_filed] = Decimal("240.00")
+
+    us_gaap = facts["facts"]["us-gaap"]
+    for concept in ("Revenues", "NetIncomeLoss"):
+        us_gaap[concept]["units"]["USD"].append(
+            {
+                "start": target_start,
+                "end": target_end,
+                "filed": refi_filed.isoformat(),
+                "form": "10-Q",
+                "val": us_gaap[concept]["units"]["USD"][8]["val"],
+            }
+        )
+
+    latest_dt = max(prices.keys())
+    pack = build_research_pack_from_payloads(
+        "PITTEST",
+        facts,
+        as_of=latest_dt,
+        price_history=prices,
+        window_start="2021-Q4",
+        current_price=Decimal("100.00"),
+    )
+    # Ensure the 2023-Q1 filing stayed on the earliest filed date (not 2025-05-05)
+    assert pack.p_fcf_valuation.percentile_confidence == "HIGH"
+    # Confirm against a clean baseline without the comparative refiling
+    clean_facts, clean_prices = _make_synthetic_xbrl_and_prices(num_quarters=20, start_year=2021)
+    clean_prices[orig_filed] = Decimal("80.00")
+    clean_prices[refi_filed] = Decimal("240.00")
+    clean_pack = build_research_pack_from_payloads(
+        "PITTEST",
+        clean_facts,
+        as_of=latest_dt,
+        price_history=clean_prices,
+        window_start="2021-Q4",
+        current_price=Decimal("100.00"),
+    )
+    assert pack.ttm_pe_valuation.median_value == clean_pack.ttm_pe_valuation.median_value
+    assert pack.p_fcf_valuation.median_value == clean_pack.p_fcf_valuation.median_value
+
+
+def test_pit_engine_negative_equity_clears_latest_roe() -> None:
+    facts, prices = _make_synthetic_xbrl_and_prices(num_quarters=16, start_year=2022)
+    eq_items = facts["facts"]["us-gaap"]["StockholdersEquity"]["units"]["USD"]
+    # Turn equity negative for the final 4 quarters while keeping debt large so IC > 0
+    for item in eq_items[-4:]:
+        item["val"] = -200_000_000
+    debt_items = facts["facts"]["us-gaap"]["LongTermDebt"]["units"]["USD"]
+    for item in debt_items[-4:]:
+        item["val"] = 2_500_000_000
+
+    latest_dt = max(prices.keys())
+    pack = build_research_pack_from_payloads(
+        "BUYBK",
+        facts,
+        as_of=latest_dt,
+        price_history=prices,
+        current_price=Decimal("90.00"),
+    )
+    assert pack.capital_efficiency.roe_ttm_pct is None
+    assert "净资产为负" in pack.capital_efficiency.capital_efficiency_note
+    assert pack.capital_efficiency.roic_ttm_pct is not None
+
+

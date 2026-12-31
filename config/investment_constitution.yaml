@@ -228,6 +228,13 @@ allocation_strategy:
 engine_calibration:
   max_dossier_age_days: 120
   max_override_ttl_days: 180
+  winner_soft_cap_pct: 25
+  satellite_initial_target_min_pct: 5
+  satellite_initial_target_max_pct: 7
+  starter_min_5y_irr_pct: 10
+  trim_max_5y_irr_spread_over_rf_pct: 2
+  default_risk_free_rate_pct: 4.25
+  tax_switch_horizon_years: 3
 
 # Robinhood YTD realized gain/loss & tax-loss harvesting parameters.
 # Defaulted to California high-earner combined marginal rates (Federal + CA + NIIT).
@@ -283,4 +290,9 @@ revision_history:
       sync and per-account email breakdown, unrealized P&L columns, and 401(k) exclusion from strategy/PDI
       calculations (missing cost basis treated as non-blocking warning; broker NAV carried forward on live
       price refresh). Scheduled briefing email Tue/Thu/Sun at 06:00 PT.
-
+  - version: "1.8.0"
+    updated_at: "2026-12-30T23:00:00-08:00"
+    summary: >
+      PRD v1.8 minimal research & trading loop: added calibration thresholds for 25% winner soft cap,
+      5-7% satellite initial target range, 3-tranche sizing, starter/trim 5Y IRR gates, default risk-free
+      rate, and CA taxable 3Y tax-switch hurdle horizon.

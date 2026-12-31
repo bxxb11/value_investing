@@ -23,16 +23,23 @@ For a busy engineer who wants satellite upside without FOMO or chasing narrow th
 2. If already at 3 active tracks, review which existing track has gone stale or lost conviction before opening a new file.
 3. Initialize `knowledge/industries/<slug>.md` from `knowledge/industries/_template.md`.
 
-### L1: Industry Compounding Dossier (`skill/industry/SKILL.md`)
+### L1: Low-Complexity Industry Pulse & 1-Page Trend Card (PRD v1.8)
+Before drafting qualitative analysis, run the free-source Layer 1 scanner:
+```bash
+uv run python -m investment_agent industry-pulse <ETF> --peers <A,B,C,D> --format markdown
+```
 Produce or incrementally update the 4 core blocks in `knowledge/industries/<slug>.md`:
 1. **1-Page Plain-English Business Logic**: What structural demand drives 5–10 year revenue and FCF growth? What breaks the thesis?
-2. **Value-Chain Profit Pool Map**: Compare Upstream / Midstream / Downstream gross margins, ROIC, FCF stability, and pricing power. Identify where durable profits actually accrue.
+2. **Value-Chain Profit Pool Map**: Compare Upstream / Midstream / Downstream gross margins, ROIC, FCF stability, and pricing power (pre-filled from `industry-pulse`).
 3. **Broad Low-Cost Sector ETF vs 3–5 Leaders Table**: Compare expense ratio / ROIC, FCF durability, and valuation sanity. Explicitly decide whether to express the theme via a broad sector ETF or promote 1–2 leaders to L2.
 4. **Industry-Level Kill Criteria**: 2–3 measurable indicators that invalidate the entire sector thesis.
 
+Set Frontmatter `trend_regime` (`STRUCTURAL_TAILWIND` | `CYCLICAL_BOTTOMING` | `PEAK_OVERHEATED` | `STRUCTURAL_HEADWIND` | `UNKNOWN`) and `one_line_trend`.
+- **Advisory-Only Boundary**: Recommended before opening a new satellite stock dossier, but **non-blocking** (missing `industry_slug` emits only a Warning in `validate-dossiers`). `trend_regime` is **pure reference context** and never alters individual stock gate signals.
+
 ### L2: Handoff to `value-investing` (`skill/SKILL.md`)
 For promoted candidate leaders only:
-- Invoke the main `value-investing` pipeline (Step 0 Recall → Steps 2–8 → Step 9 Compound).
+- Invoke the main `value-investing` pipeline (v1.4.0) and link `industry_slug` in the dossier Frontmatter.
 - Complete the **5-Card Traffic-Light Checkup** and **Feynman Check** in `knowledge/dossiers/<TICKER>.md`.
 
 ### L3: Two-Earnings-Quarter Hypothesis Tracking (No 90-Day Price Race)

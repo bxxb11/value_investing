@@ -2,12 +2,14 @@
 slug: industry-slug
 name: 行业赛道名称
 status: active                   # active | archived | invalidated (最多保留 2-3 个 active)
+trend_regime: UNKNOWN            # STRUCTURAL_TAILWIND | CYCLICAL_BOTTOMING | PEAK_OVERHEATED | STRUCTURAL_HEADWIND | UNKNOWN（纯参考背景，不改写个股门禁）
+one_line_trend: ""               # 1 句话总结行业趋势（展示于 Dossier / 晨报 / 看板）
 started_at: YYYY-MM-DD
 next_review_after: YYYY-MM-DD    # 满 2 个季度无逻辑强化则评估归档换出
 etf_proxies: []                  # 低费率宽行业 ETF（严禁高费率窄基主题炒作 ETF）
 candidate_leaders: []            # 3-5 家候选龙头，不等于必须买入
 ---
-# <行业名称> 行业复利档案
+# <行业名称> 行业复利档案（PRD v1.8 — 先跑 `industry-pulse`）
 
 ## 1. 1 页白话商业逻辑（未来 5–10 年增长驱动力）
 - **为什么这个行业在未来 5–10 年能持续创造超额自由现金流：**

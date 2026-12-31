@@ -119,11 +119,21 @@ def _resolve_status(
         for rec in pdi_result.recommendations
         if rec.satellite_gate == SatelliteGateStatus.CIRCUIT_BREAKER_HOLD
     ]
+    kill_exits = [
+        rec
+        for rec in pdi_result.recommendations
+        if rec.satellite_gate == SatelliteGateStatus.EXIT_KILL_CRITERIA
+    ]
+    trim_signals = [
+        rec
+        for rec in pdi_result.recommendations
+        if rec.satellite_gate == SatelliteGateStatus.PROFIT_TAKE_TRIM
+    ]
     core_green_buys = [
         rec
         for rec in pdi_result.recommendations
-        if rec.symbol.upper() in core_set
-        and rec.satellite_gate == SatelliteGateStatus.GREEN_BUY_ZONE
+        if (rec.symbol.upper() in core_set or rec.is_watchlist)
+        and rec.is_buy_signal
         and not rec.active_override_id
         and rec.symbol.upper() not in suppressed_syms
     ]
@@ -144,6 +154,8 @@ def _resolve_status(
         )
     urgent = bool(
         circuit_breakers
+        or kill_exits
+        or trim_signals
         or core_green_buys
         or pdi_result.drawdown_review_triggered
         or woken_overrides
@@ -152,6 +164,10 @@ def _resolve_status(
         reasons_short: list[str] = []
         if circuit_breakers:
             reasons_short.append(f"{'/'.join(r.symbol for r in circuit_breakers)} 熔断告警")
+        if kill_exits:
+            reasons_short.append(f"{'/'.join(r.symbol for r in kill_exits)} 证伪清仓")
+        if trim_signals:
+            reasons_short.append(f"{'/'.join(r.symbol for r in trim_signals)} 止盈减仓")
         if core_green_buys:
             reasons_short.append(f"{'/'.join(r.symbol for r in core_green_buys)} 绿灯买区")
         if woken_overrides:
@@ -364,6 +380,9 @@ def _build_holdings_table(
         "置信度",
         "禁止资产",
         "状态/备注",
+        "估值区间带",
+        "建仓/止盈建议",
+        "行业趋势(参考)",
     ]
     acct_meta = {acct.account_id: acct for acct in snapshot.accounts}
     k401_ids = {acct.account_id for acct in snapshot.accounts if is_401k_account(acct)}
@@ -468,6 +487,9 @@ def _build_holdings_table(
                 confidence,
                 "是" if is_prohibited else "否",
                 note,
+                rec.compact_valuation_band if rec is not None else "",
+                rec.sizing_hint if rec is not None else "",
+                rec.industry_trend_regime if rec is not None else "",
             ]
         )
     return rows
@@ -559,21 +581,49 @@ def _build_strategy_blocks(
                 ]
             )
 
-    # 3. Broad index valuations (display-only Danjuan thermometer)
+    # 3. Broad index/ETF valuations (display-only: Danjuan PE + SCHD/VXUS dividend yield)
     val_rows: list[list[Any]] = [
-        ["指数", "对应 ETF", "TTM P/E", "P/E 历史分位", "温度区间", "PB", "PB 分位", "更新日期"]
+        [
+            "指数",
+            "对应 ETF",
+            "TTM P/E",
+            "P/E 历史分位",
+            "温度区间",
+            "PB",
+            "PB 分位",
+            "更新日期",
+            "估值锚",
+            "参考区间(Display-Only)",
+        ]
     ]
     for item in index_valuations or []:
+        eff_pct = item.effective_percentile_pct
+        anchor_val = (
+            _to_float(item.dividend_yield_ttm_pct, ndigits=2)
+            if item.valuation_method == "dividend_yield_percentile"
+            else _to_float(item.pe_ttm, ndigits=2)
+        )
+        method_label = (
+            f"股息率 {anchor_val}%"
+            if item.valuation_method == "dividend_yield_percentile" and anchor_val != ""
+            else (
+                "股息率分位"
+                if item.valuation_method == "dividend_yield_percentile"
+                else "PE分位"
+            )
+        )
         val_rows.append(
             [
                 item.name,
                 item.etf_symbol,
                 _to_float(item.pe_ttm, ndigits=2),
-                _pct_to_ratio(item.pe_percentile_pct),
+                _pct_to_ratio(eff_pct),
                 item.temperature_zone,
                 _to_float(item.pb, ndigits=2),
                 _pct_to_ratio(item.pb_percentile_pct),
                 item.as_of_date or "",
+                method_label,
+                item.compact_price_band,
             ]
         )
 
@@ -652,12 +702,48 @@ def _build_strategy_blocks(
     if len(alert_rows) == 1:
         alert_rows.append(["正常", "-", "NONE", "当前无 P0/P1 告警或待处理复盘触发"])
 
+    # 6. Satellite + Watchlist lifecycle table (PRD v1.8)
+    sat_rows: list[list[Any]] = [
+        [
+            "代码",
+            "状态",
+            "门禁信号",
+            "现价",
+            "深买线(P30)",
+            "合理上限(P45)",
+            "公允中枢(P50)",
+            "泡沫线(P85)",
+            "5Y隐含IRR",
+            "行业趋势(参考)",
+            "操作建议",
+        ]
+    ]
+    for rec in pdi_result.recommendations:
+        if rec.satellite_gate is None:
+            continue
+        sat_rows.append(
+            [
+                rec.symbol,
+                "观察池" if rec.is_watchlist else "持仓",
+                rec.display_signal,
+                _to_float(rec.current_price, ndigits=2),
+                _to_float(rec.buy_zone_price, ndigits=2),
+                _to_float(rec.starter_buy_price, ndigits=2),
+                _to_float(rec.fair_value_mid_price, ndigits=2),
+                _to_float(rec.trim_zone_price, ndigits=2),
+                _pct_to_ratio(rec.estimated_5y_irr_pct),
+                rec.industry_trend_regime,
+                rec.sizing_hint or rec.conflict_resolution_note,
+            ]
+        )
+
     return {
         "bucket_summary": bucket_rows,
         "sleeve_dca": sleeve_rows,
         "index_valuations": val_rows,
         "shield_ladder": ladder_rows,
         "alerts_and_triggers": alert_rows,
+        "satellite_watchlist": sat_rows,
     }
 
 

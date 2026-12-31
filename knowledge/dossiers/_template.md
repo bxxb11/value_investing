@@ -8,9 +8,17 @@ effective_window_start: "YYYY-QX"    # 节点 2：当前商业模式定型季度
 window_locked_in_dossier: false      # 首次人工复核拐点后置 true 锁定
 primary_gate_metric: "P/FCF"         # 节点 2：唯一主判锚（P/FCF | P/True FCF | Forward P/E | Forward 12M P/E）
 percentile_confidence: "MISSING"     # HIGH (>=12季且有分位) | LOW (<12季) | MISSING (缺精确分位)
-buy_zone_price: null                 # 节点 2 -> 节点 3 契约：HIGH 置信 30% 分位买入价（LOW/MISSING 填 null）
+deep_buy_low_price: null             # PRD v1.8 四档区间：P20 深买下沿
+buy_zone_price: null                 # 节点 2 -> 节点 3 契约：HIGH 置信 P30 深买上限（LOW/MISSING 填 null）
+starter_buy_price: null              # PRD v1.8 四档区间：P45 合理建仓上限（配 IRR >= 10%）
+fair_value_mid_price: null           # PRD v1.8 四档区间：P50 公允中枢
+fair_value_high_price: null          # PRD v1.8 四档区间：P65 公允上沿
+trim_zone_price: null                # PRD v1.8 四档区间：P85 泡沫止盈触发线
+estimated_5y_irr_pct: null           # PRD v1.8：由 research-pack 确定性估算的 5Y 隐含年化回报 (%)
 business_cyclicality: "STABLE_COMPOUNDER"  # STABLE_COMPOUNDER | CYCLICAL_OR_CAPEX_DRIVEN | FINANCIAL_OR_REIT | ETF_INDEX
 profit_engine: ""                    # 节点 1（撕标签）：真实利润引擎
+industry_slug: ""                    # 推荐关联 knowledge/industries/<slug>.md（仅参考背景，非阻断）
+initial_target_weight_pct: 6.0       # 单只卫星初始目标权重（默认 5%-7%，分 3 梯队建仓）
 guidance_trend: "MISSING"            # 美股铁律 2：RAISED | INLINE | CUT | MISSING（CUT 强制拦在黄灯，严禁接飞刀）
 roic_ttm_pct: null                   # 美股铁律 1：TTM ROIC (%)，由 research-pack 确定性计算
 net_share_change_3y_pct: null        # 美股铁律 3：3 年稀释后总股本变动率 (%)，负值代表真缩股
@@ -19,10 +27,12 @@ red_team_status: "SKIPPED"           # Layer 2 红队：PASSED | CONCERNS_UNRESO
 red_team_concerns: []                # 红队提出的高危异议清单
 circuit_breaker_flags: []            # 非空即最高优先级触发 CIRCUIT_BREAKER_HOLD（高于 GRAY）
 unfreeze_conditions: []              # 对称解封条件列表：[{condition, status: pending|cleared, verification_source}]
-research_signal: "GRAY_DATA_MISSING" # CIRCUIT_BREAKER_HOLD | GRAY_DATA_MISSING | YELLOW_ANTI_FOMO | GREEN_BUY_ZONE
+kill_criteria_triggered: false       # true 即触发 EXIT_KILL_CRITERIA（无视税负清仓）
+kill_criteria_reasons: []            # 已触发的 Kill Criteria 证据列表
+research_signal: "GRAY_DATA_MISSING" # CIRCUIT_BREAKER_HOLD | EXIT_KILL_CRITERIA | GRAY_DATA_MISSING | PROFIT_TAKE_TRIM | YELLOW_ANTI_FOMO | GREEN_STARTER | GREEN_BUY_ZONE
 tags: []
 ---
-# <TICKER> 复利研究档案（PRD v1.6.2 / Skill v1.3.0）
+# <TICKER> 复利研究档案（PRD v1.8 / Skill v1.4.0）
 
 ## 1. 一句话核心论点（供日报与快速 Recall）
 <!-- 用 1-2 句大白话写清商业核心与为什么它值得占卫星仓位 -->

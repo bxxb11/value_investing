@@ -1557,3 +1557,227 @@ def analyze_robinhood_taxes(
         data_warnings=data_warnings,
         has_incomplete_data=has_incomplete_data,
     )
+
+
+def evaluate_tax_switch(
+    *,
+    sell_symbol: str,
+    buy_symbol: str,
+    expected_annual_alpha_pct: Decimal,
+    constitution: InvestmentConstitution,
+    snapshot: PortfolioSnapshot | None = None,
+    transactions: list[Transaction] | None = None,
+    quantity: Decimal | None = None,
+    current_price: Decimal | None = None,
+    avg_cost: Decimal | None = None,
+    holding_term: HoldingTerm | None = None,
+    horizon_years: int | None = None,
+    baseline_old_return_pct: Decimal = Decimal("8.0"),
+    as_of_date: date | None = None,
+):
+    """Evaluate whether switching out of a CA Taxable holding clears the tax-drag hurdle."""
+    from investment_agent.tax.models import TaxSwitchAnalysis
+
+    sell_sym = sell_symbol.strip().upper()
+    buy_sym = buy_symbol.strip().upper()
+    ref_date = as_of_date or (snapshot.as_of.date() if snapshot is not None else date.today())
+    tax_cfg = constitution.tax_profile
+    years = horizon_years or constitution.engine_calibration.tax_switch_horizon_years
+    warnings: list[str] = []
+
+    qty_val = quantity
+    px_val = current_price
+    cost_val = avg_cost
+    term_val = holding_term
+
+    # Optionally resolve taxable holding from snapshot
+    if snapshot is not None and (qty_val is None or px_val is None or cost_val is None):
+        acct_types = {a.account_id: a.account_type for a in snapshot.accounts}
+        taxable_pos = [
+            p
+            for p in snapshot.positions
+            if p.symbol.upper() == sell_sym
+            and acct_types.get(p.account_id, p.account_type) == AccountType.TAXABLE
+            and p.quantity > _ZERO
+        ]
+        if taxable_pos:
+            tot_qty = sum((p.quantity for p in taxable_pos), _ZERO)
+            tot_mv = sum((p.market_value for p in taxable_pos), _ZERO)
+            cost_sum = Decimal("0")
+            has_all_cost = True
+            for p in taxable_pos:
+                if p.cost_basis is not None and p.cost_basis > _ZERO:
+                    cost_sum += p.cost_basis
+                elif p.average_cost is not None and p.average_cost > _ZERO:
+                    cost_sum += p.average_cost * p.quantity
+                else:
+                    has_all_cost = False
+            if qty_val is None:
+                qty_val = tot_qty
+            if px_val is None and tot_qty > _ZERO:
+                px_val = tot_mv / tot_qty
+            if cost_val is None and has_all_cost and tot_qty > _ZERO:
+                cost_val = cost_sum / tot_qty
+
+    # Check approaching LT window via FIFO lots if transactions supplied
+    if transactions and term_val is None:
+        buy_dates = sorted(
+            tx.tx_date
+            for tx in transactions
+            if tx.symbol
+            and tx.symbol.upper() == sell_sym
+            and tx.tx_type == TransactionType.BUY
+            and tx.tx_date <= ref_date
+        )
+        if buy_dates:
+            oldest = buy_dates[0]
+            lt_date = _add_one_year(oldest)
+            if ref_date >= lt_date:
+                term_val = HoldingTerm.LONG_TERM
+            else:
+                term_val = HoldingTerm.SHORT_TERM
+                days_rem = (lt_date - ref_date).days
+                if days_rem <= tax_cfg.lt_approaching_window_days:
+                    warnings.append(
+                        f"临近长期优惠税率：最早买入批次距满 1 年仅剩 {days_rem} 天"
+                        f"（{lt_date.isoformat()} 转 LT），"
+                        f"等待可从 {tax_cfg.short_term_tax_rate_pct}% 降至 "
+                        f"{tax_cfg.long_term_tax_rate_pct}%。"
+                    )
+
+    if qty_val is None or qty_val <= _ZERO:
+        raise ValueError(f"无法确定 {sell_sym} 拟卖出数量，请通过 --qty 提供。")
+    if px_val is None or px_val <= _ZERO:
+        raise ValueError(f"无法确定 {sell_sym} 当前价格，请通过 --price 提供。")
+    if cost_val is None or cost_val < _ZERO:
+        raise ValueError(f"无法确定 {sell_sym} 持仓成本，请通过 --avg-cost 提供。")
+
+    if term_val is None:
+        term_val = HoldingTerm.LONG_TERM
+        warnings.append("未提供买入日期或持仓期限，默认按 LONG_TERM (长期) 税率估算。")
+
+    st_rate = tax_cfg.short_term_tax_rate_pct
+    lt_rate = tax_cfg.long_term_tax_rate_pct
+    applicable_rate = (
+        st_rate if term_val == HoldingTerm.SHORT_TERM else lt_rate
+    )
+    t_now = float(applicable_rate) / 100.0
+    t_lt = float(lt_rate) / 100.0
+
+    proceeds = _q2(qty_val * px_val)
+    basis = _q2(qty_val * cost_val)
+    gain = _q2(proceeds - basis)
+
+    v_f = float(proceeds)
+    b_f = float(basis)
+    r_old = float(baseline_old_return_pct) / 100.0
+    r_new = (float(baseline_old_return_pct) + float(expected_annual_alpha_pct)) / 100.0
+
+    if gain < _ZERO:
+        # Loss harvesting bonus: selling unlocks immediate tax credit
+        tax_credit = _q2((-gain) * applicable_rate / Decimal("100"))
+        est_tax_bill = -tax_credit
+        v_net = v_f + float(tax_credit)
+        hold_term_val = v_f * ((1.0 + r_old) ** years) * (1.0 - t_lt) + t_lt * b_f
+        switch_term_val = v_net * ((1.0 + r_new) ** years) * (1.0 - t_lt) + t_lt * v_net
+        net_adv = _q2(Decimal(str(switch_term_val - hold_term_val)))
+        warnings.append(
+            f"注意 30 天洗售规则：卖出 {sell_sym} 后 31 天内勿在任何账户（含 IRA）买回同标的。"
+        )
+        verdict = "TLH_BONUS_SWITCH"
+        rationale = (
+            f"{sell_sym} 当前浮亏 ${_q2(-gain)}，换股可额外释放约 ${tax_credit} 抵税额度，"
+            "无税负损耗门槛。"
+        )
+        return TaxSwitchAnalysis(
+            sell_symbol=sell_sym,
+            buy_symbol=buy_sym,
+            holding_term=term_val,
+            quantity_to_sell=qty_val,
+            current_price=_q2(px_val),
+            cost_basis_per_share=_q2(cost_val),
+            gross_proceeds_usd=proceeds,
+            cost_basis_usd=basis,
+            unrealized_gain_loss_usd=gain,
+            applicable_tax_rate_pct=applicable_rate,
+            long_term_tax_rate_pct=lt_rate,
+            horizon_years=years,
+            baseline_old_return_pct=baseline_old_return_pct,
+            expected_annual_alpha_pct=expected_annual_alpha_pct,
+            estimated_tax_bill_usd=est_tax_bill,
+            net_reinvestable_usd=_q2(Decimal(str(v_net))),
+            tax_drag_pct=Decimal("0.00"),
+            capital_recovery_annual_hurdle_pct=Decimal("0.00"),
+            exact_after_tax_breakeven_alpha_pct=Decimal("0.00"),
+            hold_terminal_after_tax_usd=_q2(Decimal(str(hold_term_val))),
+            switch_terminal_after_tax_usd=_q2(Decimal(str(switch_term_val))),
+            net_advantage_usd=net_adv,
+            verdict=verdict,
+            rationale=rationale,
+            warnings=warnings,
+        )
+
+    # Unrealized gain (or breakeven)
+    tax_now = float(gain) * t_now
+    est_tax_bill = _q2(Decimal(str(tax_now)))
+    v_net = max(0.01, v_f - tax_now)
+    tax_drag = _q2(Decimal(str((tax_now / v_f) * 100.0))) if v_f > 0 else Decimal("0.00")
+
+    w_hold = v_f * ((1.0 + r_old) ** years) * (1.0 - t_lt) + t_lt * b_f
+    w_switch = v_net * ((1.0 + r_new) ** years) * (1.0 - t_lt) + t_lt * v_net
+
+    cap_recovery = (((v_f / v_net) ** (1.0 / years)) - 1.0) * 100.0
+    rhs = (w_hold - t_lt * v_net) / (v_net * (1.0 - t_lt)) if t_lt < 1.0 else 1.0
+    if rhs > 0:
+        r_new_be = (rhs ** (1.0 / years)) - 1.0
+        exact_be_alpha = (r_new_be - r_old) * 100.0
+    else:
+        exact_be_alpha = 0.0
+
+    be_alpha_dec = _q2(Decimal(str(exact_be_alpha)))
+    net_adv = _q2(Decimal(str(w_switch - w_hold)))
+    verdict = (
+        "SWITCH_WORTHWHILE"
+        if expected_annual_alpha_pct >= be_alpha_dec
+        else "HOLD_TAX_DRAG_TOO_HIGH"
+    )
+    if verdict == "SWITCH_WORTHWHILE":
+        rationale = (
+            f"预期年化超额 +{expected_annual_alpha_pct}% ≥ 税后打平门槛 +{be_alpha_dec}%"
+            f"（{years} 年期），税后终值净多 ${_q2(Decimal(str(w_switch - w_hold)))}。"
+        )
+    else:
+        rationale = (
+            f"税后不划算，拦截换手：卖出需交税 ${est_tax_bill}（损耗本金 {tax_drag}%），"
+            f"{years} 年期需 {buy_sym} 每年跑赢至少 +{be_alpha_dec}% 才回本"
+            f"（当前预期仅 +{expected_annual_alpha_pct}%）。"
+        )
+
+    return TaxSwitchAnalysis(
+        sell_symbol=sell_sym,
+        buy_symbol=buy_sym,
+        holding_term=term_val,
+        quantity_to_sell=qty_val,
+        current_price=_q2(px_val),
+        cost_basis_per_share=_q2(cost_val),
+        gross_proceeds_usd=proceeds,
+        cost_basis_usd=basis,
+        unrealized_gain_loss_usd=gain,
+        applicable_tax_rate_pct=applicable_rate,
+        long_term_tax_rate_pct=lt_rate,
+        horizon_years=years,
+        baseline_old_return_pct=baseline_old_return_pct,
+        expected_annual_alpha_pct=expected_annual_alpha_pct,
+        estimated_tax_bill_usd=est_tax_bill,
+        net_reinvestable_usd=_q2(Decimal(str(v_net))),
+        tax_drag_pct=tax_drag,
+        capital_recovery_annual_hurdle_pct=_q2(Decimal(str(cap_recovery))),
+        exact_after_tax_breakeven_alpha_pct=be_alpha_dec,
+        hold_terminal_after_tax_usd=_q2(Decimal(str(w_hold))),
+        switch_terminal_after_tax_usd=_q2(Decimal(str(w_switch))),
+        net_advantage_usd=net_adv,
+        verdict=verdict,
+        rationale=rationale,
+        warnings=warnings,
+    )
+

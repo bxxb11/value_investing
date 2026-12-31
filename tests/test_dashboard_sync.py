@@ -461,3 +461,75 @@ def test_cli_sync_dashboard_csv_dry_run(tmp_path: Path, capsys: pytest.CaptureFi
     saved = json.loads(out_file.read_text(encoding="utf-8"))
     assert saved["schema_version"] == "1.0"
     assert "bucket_summary" in saved["strategy_blocks"]
+
+
+def test_dashboard_sync_prd_v1_8_columns_watchlist_and_escalation() -> None:
+    constitution = load_constitution(Path("config/investment_constitution.yaml"))
+    snap = _sample_multi_broker_snapshot()
+    tradable_snap, _ = split_401k_from_snapshot(snap)
+
+    # Trailing Holdings cols 18..20, index_valuations cols 8..9, and satellite_watchlist block
+    d_watch = DossierSummary(
+        symbol="NVDA",
+        status="healthy",
+        asset_track="SATELLITE_STOCK",
+        percentile_confidence="HIGH",
+        buy_zone_price=Decimal("100"),
+        starter_buy_price=Decimal("125"),
+        fair_value_mid_price=Decimal("140"),
+        trim_zone_price=Decimal("180"),
+        estimated_5y_irr_pct=Decimal("12.0"),
+        industry_slug="semis",
+        last_reviewed=date(2026, 12, 10),
+        valid_until=date(2027, 3, 10),
+    )
+    pdi_wl = evaluate_portfolio_decisions(
+        tradable_snap,
+        constitution,
+        dossiers={"NVDA": d_watch},
+        watchlist_prices={"NVDA": Decimal("115")},
+    )
+    payload_wl = build_dashboard_payload(
+        snap,
+        pdi_wl,
+        constitution,
+        decision_snapshot=tradable_snap,
+    )
+    assert len(payload_wl.holdings[0]) == 21
+    assert len(payload_wl.strategy_blocks["index_valuations"][0]) == 10
+    assert "satellite_watchlist" in payload_wl.strategy_blocks
+    wl_rows = payload_wl.strategy_blocks["satellite_watchlist"][1:]
+    assert any(r[0] == "NVDA" and r[1] == "观察池" and r[2] == "GREEN_STARTER" for r in wl_rows)
+    ov_wl = {r[0]: r[1] for r in payload_wl.overview[1:]}
+    assert ov_wl["status_level"] == "ATTENTION"
+
+    # EXIT_KILL_CRITERIA escalates to ATTENTION
+    d_exit = d_watch.model_copy(
+        update={
+            "symbol": "MCD",
+            "kill_criteria_triggered": True,
+            "kill_criteria_reasons": ["Broken unit economics"],
+        }
+    )
+    pdi_exit = evaluate_portfolio_decisions(tradable_snap, constitution, dossiers={"MCD": d_exit})
+    payload_exit = build_dashboard_payload(
+        snap, pdi_exit, constitution, decision_snapshot=tradable_snap
+    )
+    ov_exit = {r[0]: r[1] for r in payload_exit.overview[1:]}
+    assert ov_exit["status_level"] == "ATTENTION"
+
+    # PROFIT_TAKE_TRIM escalates to ATTENTION
+    d_trim = d_watch.model_copy(
+        update={
+            "symbol": "MCD",
+            "trim_zone_price": Decimal("100"),
+            "estimated_5y_irr_pct": Decimal("4.0"),
+        }
+    )
+    pdi_trim = evaluate_portfolio_decisions(tradable_snap, constitution, dossiers={"MCD": d_trim})
+    payload_trim = build_dashboard_payload(
+        snap, pdi_trim, constitution, decision_snapshot=tradable_snap
+    )
+    ov_trim = {r[0]: r[1] for r in payload_trim.overview[1:]}
+    assert ov_trim["status_level"] == "ATTENTION"
+

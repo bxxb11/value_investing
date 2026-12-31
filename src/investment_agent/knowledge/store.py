@@ -198,6 +198,12 @@ class KnowledgeStore:
             buy_zone = _parse_opt_decimal(meta.get("buy_zone_price"))
             if buy_zone is None and isinstance(meta.get("valuation_anchors"), dict):
                 buy_zone = _parse_opt_decimal(meta["valuation_anchors"].get("buy_zone_price"))
+            kc_raw = meta.get("kill_criteria_reasons") or []
+            kc_reasons = (
+                [str(r).strip() for r in kc_raw if str(r).strip()]
+                if isinstance(kc_raw, list)
+                else []
+            )
             raw_conf = str(meta.get("percentile_confidence") or "MISSING").strip().upper()
             if raw_conf not in {"HIGH", "LOW", "MISSING"}:
                 raw_conf = "MISSING"
@@ -220,10 +226,20 @@ class KnowledgeStore:
                 window_locked_in_dossier=bool(meta.get("window_locked_in_dossier", False)),
                 primary_gate_metric=primary_metric,
                 percentile_confidence=raw_conf,
+                deep_buy_low_price=_parse_opt_decimal(meta.get("deep_buy_low_price")),
                 buy_zone_price=buy_zone,
+                starter_buy_price=_parse_opt_decimal(meta.get("starter_buy_price")),
+                fair_value_mid_price=_parse_opt_decimal(meta.get("fair_value_mid_price")),
+                fair_value_high_price=_parse_opt_decimal(meta.get("fair_value_high_price")),
+                trim_zone_price=_parse_opt_decimal(meta.get("trim_zone_price")),
+                estimated_5y_irr_pct=_parse_signed_decimal(meta.get("estimated_5y_irr_pct")),
                 business_cyclicality=str(meta.get("business_cyclicality") or "").strip().upper(),
                 circuit_breaker_flags=cb_flags,
                 unfreeze_conditions=unfreeze_conditions,
+                kill_criteria_triggered=bool(meta.get("kill_criteria_triggered", False)),
+                kill_criteria_reasons=kc_reasons,
+                industry_slug=str(meta.get("industry_slug") or "").strip().lower(),
+                initial_target_weight_pct=_parse_opt_decimal(meta.get("initial_target_weight_pct")),
                 research_signal=str(meta.get("research_signal") or "").strip().upper(),
                 last_reviewed=_parse_opt_date(meta.get("last_reviewed")),
                 valid_until=_parse_opt_date(meta.get("valid_until")),
@@ -263,8 +279,11 @@ class KnowledgeStore:
         signal = str(meta.get("research_signal") or "").strip().upper()
         allowed_signals = {
             "CIRCUIT_BREAKER_HOLD",
+            "EXIT_KILL_CRITERIA",
             "GRAY_DATA_MISSING",
+            "PROFIT_TAKE_TRIM",
             "YELLOW_ANTI_FOMO",
+            "GREEN_STARTER",
             "GREEN_BUY_ZONE",
         }
         if signal not in allowed_signals:
@@ -289,6 +308,25 @@ class KnowledgeStore:
         if rt_status and rt_status not in {"PASSED", "CONCERNS_UNRESOLVED", "SKIPPED"}:
             errors.append(f"{path.name}: red_team_status='{rt_status}' 非法")
 
+        # Monotonicity check across any provided valuation band prices
+        ordered_fields = [
+            ("deep_buy_low_price", _parse_opt_decimal(meta.get("deep_buy_low_price"))),
+            ("buy_zone_price", _parse_opt_decimal(meta.get("buy_zone_price"))),
+            ("starter_buy_price", _parse_opt_decimal(meta.get("starter_buy_price"))),
+            ("fair_value_mid_price", _parse_opt_decimal(meta.get("fair_value_mid_price"))),
+            ("fair_value_high_price", _parse_opt_decimal(meta.get("fair_value_high_price"))),
+            ("trim_zone_price", _parse_opt_decimal(meta.get("trim_zone_price"))),
+        ]
+        present = [(name, val) for name, val in ordered_fields if val is not None]
+        for (prev_name, prev_val), (curr_name, curr_val) in zip(
+            present, present[1:], strict=False
+        ):
+            if prev_val > curr_val:
+                errors.append(
+                    f"{path.name}: 估值价格带顺序非法 ({prev_name}={prev_val} > "
+                    f"{curr_name}={curr_val})"
+                )
+
         # Cross-field consistency guardrails
         if signal == "CIRCUIT_BREAKER_HOLD":
             uf = meta.get("unfreeze_conditions") or []
@@ -297,21 +335,54 @@ class KnowledgeStore:
                     f"{path.name}: CIRCUIT_BREAKER_HOLD 必须填写对称解封条件 unfreeze_conditions"
                 )
 
-        if signal == "GREEN_BUY_ZONE":
+        if signal in {"GREEN_BUY_ZONE", "GREEN_STARTER"}:
             if conf != "HIGH":
-                errors.append(f"{path.name}: GREEN_BUY_ZONE 要求 percentile_confidence == HIGH")
-            if _parse_opt_decimal(meta.get("buy_zone_price")) is None:
-                errors.append(f"{path.name}: GREEN_BUY_ZONE 必须填写正数 buy_zone_price")
+                errors.append(f"{path.name}: {signal} 要求 percentile_confidence == HIGH")
+            if signal == "GREEN_BUY_ZONE":
+                if _parse_opt_decimal(meta.get("buy_zone_price")) is None:
+                    errors.append(f"{path.name}: GREEN_BUY_ZONE 必须填写正数 buy_zone_price")
+            else:
+                if (
+                    _parse_opt_decimal(meta.get("starter_buy_price")) is None
+                    and _parse_opt_decimal(meta.get("buy_zone_price")) is None
+                ):
+                    errors.append(
+                        f"{path.name}: GREEN_STARTER 必须填写正数 "
+                        "starter_buy_price 或 buy_zone_price"
+                    )
             if guidance == "CUT":
                 errors.append(
-                    f"{path.name}: guidance_trend=CUT 时禁止标为 GREEN_BUY_ZONE（严禁接飞刀）"
+                    f"{path.name}: guidance_trend=CUT 时禁止标为 {signal}（严禁接飞刀）"
                 )
             if rt_status == "CONCERNS_UNRESOLVED":
                 errors.append(
-                    f"{path.name}: red_team_status=CONCERNS_UNRESOLVED 时禁止标为 GREEN_BUY_ZONE"
+                    f"{path.name}: red_team_status=CONCERNS_UNRESOLVED 时禁止标为 {signal}"
                 )
 
         return errors
+
+    def validate_dossier_warnings(
+        self, path: Path, known_industry_slugs: set[str] | None = None
+    ) -> list[str]:
+        """Return non-blocking warnings for a dossier file (e.g., missing industry_slug)."""
+        warnings: list[str] = []
+        meta, _body = _parse_frontmatter(path.read_text(encoding="utf-8"))
+        if not meta:
+            return warnings
+        track = str(meta.get("asset_track") or "SATELLITE_STOCK").strip().upper()
+        if track != "SATELLITE_STOCK":
+            return warnings
+        slug = str(meta.get("industry_slug") or "").strip().lower()
+        if not slug:
+            warnings.append(
+                f"{path.name}: 建议补充 industry_slug 并先产出 1 页行业趋势卡（非阻断提示）"
+            )
+        elif known_industry_slugs is not None and slug not in known_industry_slugs:
+            warnings.append(
+                f"{path.name}: industry_slug='{slug}' 未在 knowledge/industries/ 中找到"
+                "（非阻断提示）"
+            )
+        return warnings
 
     def validate_all_dossiers(self) -> dict[str, list[str]]:
         """Validate all non-template dossier files in ``knowledge/dossiers/``."""
@@ -326,19 +397,50 @@ class KnowledgeStore:
                 results[path.name] = errs
         return results
 
+    def validate_all_dossiers_with_warnings(
+        self,
+    ) -> tuple[dict[str, list[str]], dict[str, list[str]]]:
+        """Validate all dossiers returning ``(blocking_errors, non_blocking_warnings)``."""
+        errors: dict[str, list[str]] = {}
+        warnings: dict[str, list[str]] = {}
+        if not self.dossiers_dir.is_dir():
+            return errors, warnings
+        known_slugs = {t.slug.strip().lower() for t in self.load_industries()}
+        for path in sorted(self.dossiers_dir.glob("*.md")):
+            if path.name.startswith("_") or path.name.startswith("."):
+                continue
+            errs = self.validate_dossier_file(path)
+            if errs:
+                errors[path.name] = errs
+            warns = self.validate_dossier_warnings(path, known_industry_slugs=known_slugs)
+            if warns:
+                warnings[path.name] = warns
+        return errors, warnings
+
     def load_industries(self) -> list[IndustryTrackSummary]:
         if not self.industries_dir.is_dir():
             return []
         tracks: list[IndustryTrackSummary] = []
+        allowed_regimes = {
+            "STRUCTURAL_TAILWIND",
+            "CYCLICAL_BOTTOMING",
+            "PEAK_OVERHEATED",
+            "STRUCTURAL_HEADWIND",
+            "UNKNOWN",
+        }
         for path in sorted(self.industries_dir.glob("*.md")):
             if path.name.startswith("_") or path.name.startswith("."):
                 continue
             meta, _ = _parse_frontmatter(path.read_text(encoding="utf-8"))
+            raw_regime = str(meta.get("trend_regime") or "UNKNOWN").strip().upper()
+            regime = raw_regime if raw_regime in allowed_regimes else "UNKNOWN"
             tracks.append(
                 IndustryTrackSummary(
-                    slug=str(meta.get("slug") or path.stem),
-                    name=str(meta.get("name") or path.stem),
-                    status=str(meta.get("status") or "active"),
+                    slug=str(meta.get("slug") or path.stem).strip().lower(),
+                    name=str(meta.get("name") or path.stem).strip(),
+                    status=str(meta.get("status") or "active").strip().lower(),
+                    trend_regime=regime,
+                    one_line_trend=str(meta.get("one_line_trend") or "").strip(),
                     started_at=_parse_opt_date(meta.get("started_at")),
                     next_review_after=_parse_opt_date(meta.get("next_review_after")),
                     etf_proxies=[str(x).upper() for x in (meta.get("etf_proxies") or [])],
@@ -348,3 +450,47 @@ class KnowledgeStore:
                 )
             )
         return tracks
+
+    def validate_industry_file(self, path: Path) -> list[str]:
+        """Validate a single industry trend card Markdown file."""
+        errors: list[str] = []
+        meta, _body = _parse_frontmatter(path.read_text(encoding="utf-8"))
+        if not meta:
+            return [f"{path.name}: 缺少有效的 YAML Frontmatter (--- ... ---)"]
+        slug = str(meta.get("slug") or "").strip().lower()
+        if not slug or slug == "industry-slug":
+            errors.append(f"{path.name}: 缺少有效 slug 字段")
+        name = str(meta.get("name") or "").strip()
+        if not name or name == "行业赛道名称":
+            errors.append(f"{path.name}: 缺少有效 name 字段")
+        status = str(meta.get("status") or "").strip().lower()
+        if status not in {"active", "archived", "invalidated"}:
+            errors.append(f"{path.name}: status='{status}' 非法")
+        raw_regime = str(meta.get("trend_regime") or "UNKNOWN").strip().upper()
+        allowed_regimes = {
+            "STRUCTURAL_TAILWIND",
+            "CYCLICAL_BOTTOMING",
+            "PEAK_OVERHEATED",
+            "STRUCTURAL_HEADWIND",
+            "UNKNOWN",
+        }
+        if raw_regime not in allowed_regimes:
+            errors.append(
+                f"{path.name}: trend_regime='{raw_regime}' 非法"
+                f"（仅允许 {sorted(allowed_regimes)}）"
+            )
+        return errors
+
+    def validate_all_industries(self) -> dict[str, list[str]]:
+        """Validate all non-template industry files in ``knowledge/industries/``."""
+        results: dict[str, list[str]] = {}
+        if not self.industries_dir.is_dir():
+            return results
+        for path in sorted(self.industries_dir.glob("*.md")):
+            if path.name.startswith("_") or path.name.startswith("."):
+                continue
+            errs = self.validate_industry_file(path)
+            if errs:
+                results[path.name] = errs
+        return results
+

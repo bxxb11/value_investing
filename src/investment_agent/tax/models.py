@@ -253,3 +253,34 @@ class RobinhoodTaxReport(BaseModel):
     actions: list[TaxSavingAction] = Field(default_factory=list)
     data_warnings: list[str] = Field(default_factory=list)
     has_incomplete_data: bool = False
+
+
+class TaxSwitchAnalysis(BaseModel):
+    """California Taxable after-tax switch hurdle evaluation (PRD v1.8)."""
+
+    sell_symbol: str
+    buy_symbol: str
+    holding_term: HoldingTerm = HoldingTerm.LONG_TERM
+    quantity_to_sell: Decimal
+    current_price: Decimal
+    cost_basis_per_share: Decimal
+    gross_proceeds_usd: Decimal
+    cost_basis_usd: Decimal
+    unrealized_gain_loss_usd: Decimal
+    applicable_tax_rate_pct: Decimal
+    long_term_tax_rate_pct: Decimal
+    horizon_years: int
+    baseline_old_return_pct: Decimal
+    expected_annual_alpha_pct: Decimal
+    estimated_tax_bill_usd: Decimal
+    net_reinvestable_usd: Decimal
+    tax_drag_pct: Decimal
+    capital_recovery_annual_hurdle_pct: Decimal
+    exact_after_tax_breakeven_alpha_pct: Decimal
+    hold_terminal_after_tax_usd: Decimal
+    switch_terminal_after_tax_usd: Decimal
+    net_advantage_usd: Decimal
+    verdict: str  # "SWITCH_WORTHWHILE" | "HOLD_TAX_DRAG_TOO_HIGH" | "TLH_BONUS_SWITCH"
+    rationale: str
+    warnings: list[str] = Field(default_factory=list)
+

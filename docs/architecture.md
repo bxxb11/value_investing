@@ -26,14 +26,17 @@ Reference: [Personal Investment Agent — PRD v1.6.1](https://docs.google.com/do
 - **Retirement Goal Tracker (`src/investment_agent/goal_tracker/`)**: 15-year `$2M` monthly-compounding projection and 3-lever sensitivity analysis (`simulate-goal`).
 - **30-Day Observation Mode & Known Limitations**: Daily briefing enters observation mode when broker snapshots are >30 days stale. Systematic boundaries (`SYS-01` to `SYS-05`) are tracked in [`docs/known_limitations.md`](known_limitations.md).
 
-## P0–P3 Deterministic Conflict Resolution & 4-State Satellite Gate
+## P0–P3 Deterministic Conflict Resolution & 6-State Satellite Lifecycle (PRD v1.8)
 
 - **P0 (Highest) — Data Quality Gate**: Any critical failure (empty portfolio, missing quantity/cost basis in taxable accounts, reconciliation mismatch, stale market price > 1 trading day, or transaction ID conflict) immediately **blocks formal recommendations**.
-- **P1 — Independent Hard-Constraint Alerts**: Single-stock `> 15%`, sector cap, cash floor, and prohibited assets (`0%` red line) are emitted as independent `P1Alert` banners so they never overwrite satellite circuit breakers.
-- **P2 / Node 3 — Satellite 4-State Gate (strict priority)**:
+- **P1 — Independent Hard-Constraint Alerts**: Single-stock `> 15%` **buy hard cap** (with a **15%–25% winner drift buffer** warning against blind CA taxable trims), sector cap, cash floor, and prohibited assets (`0%` red line) are emitted as independent `P1Alert` banners so they never overwrite satellite circuit breakers.
+- **P2 / P3 — Node 3 Satellite 6-State Lifecycle (held + unheld Watchlist dossiers, strict priority)**:
   1. `CIRCUIT_BREAKER_HOLD` (SEC EDGAR Form 12b-25 `NT 10-K`/`NT 10-Q`, Dossier `circuit_breaker_flags`, or pending `unfreeze_conditions`)
-  2. `GRAY_DATA_MISSING` (missing/stale dossier `> 120d`, past `valid_until`, earlier than latest 10-K/10-Q, or missing `buy_zone_price` / `percentile_confidence`)
-  3. `YELLOW_ANTI_FOMO` (`current_price >= buy_zone_price`, `LOW` confidence `< 12` quarters, or AI `YELLOW_ANTI_FOMO` guardrail)
-  4. `GREEN_BUY_ZONE` (no breaker, `HIGH` confidence, `current_price < buy_zone_price`)
-- **P3 — Core ETF Protection Law**: Broad Core ETFs (`VOO` / `QQQM` / `SCHD` / `VXUS`) are never trimmed on valuation; monthly DCA routes strictly by underweight deficit, and SGOV deploys via `VOO` ATH drawdown target-cap anchoring (`-15%` → `3.5%`, `-20%` → `2.0%`, `-25%` → `0.5%` floor) with a FRED `HY OAS >= 6.5%` soft-brake warning.
+  2. `EXIT_KILL_CRITERIA` (Kill Criteria triggered or `status=invalidated`; exits regardless of capital gains tax)
+  3. `GRAY_DATA_MISSING` (missing/stale dossier `> 120d`, past `valid_until`, earlier than latest 10-K/10-Q, or missing `buy_zone_price` / `percentile_confidence`)
+  4. `PROFIT_TAKE_TRIM` (bubble zone `>= P85` with `5Y IRR < RF + 2%`, or `> 25%` winner soft-cap above fair value; pair with `tax-switch-check` / LT lots)
+  5. `YELLOW_ANTI_FOMO` (above P45 starter cap, starter band below 10% IRR hurdle, `LOW` confidence `< 12` quarters, `guidance_trend=CUT`, or `red_team_status=CONCERNS_UNRESOLVED`)
+  6. `GREEN_STARTER` (`[P30, P45)` with `5Y IRR >= 10%`, 1/3 starter tranche) / `GREEN_BUY_ZONE` (`< P30` deep value, 3-tranche sizing toward 5%–7% target)
+- **Advisory Industry Context (`industry-pulse`)**: Sector ETF relative strength vs `VOO`, peer profit-pool comparison, and 4-tier `trend_regime` are displayed strictly as non-blocking reference context and never alter satellite gates.
+- **P3 — Core ETF Protection Law**: Broad Core ETFs (`VOO` / `QQQM` / `SCHD` / `VXUS`) are never trimmed on valuation; Danjuan PE bands (`VOO/QQQM`) and dividend-yield inverted price bands (`SCHD/VXUS`) are **100% display-only**. Monthly DCA routes strictly by underweight deficit, and SGOV deploys via `VOO` ATH drawdown target-cap anchoring (`-15%` → `3.5%`, `-20%` → `2.0%`, `-25%` → `0.5%` floor) with a FRED `HY OAS >= 6.5%` soft-brake warning.
 

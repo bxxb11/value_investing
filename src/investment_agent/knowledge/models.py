@@ -93,11 +93,12 @@ class ScopedOverride(BaseModel):
             "P0_BLOCK",
             "P2_THESIS_INVALIDATED",
             "CIRCUIT_BREAKER_HOLD",
+            "EXIT_KILL_CRITERIA",
         }
         if any(a.strip().upper() in forbidden for a in self.suppressed_actions):
             raise ValueError(
                 "Overrides are strictly forbidden from suppressing P0, P2 INVALIDATED, "
-                "or CIRCUIT_BREAKER_HOLD."
+                "CIRCUIT_BREAKER_HOLD, or EXIT_KILL_CRITERIA."
             )
         return self
 
@@ -127,7 +128,7 @@ class UnfreezeCondition(BaseModel):
 
 
 class DossierSummary(BaseModel):
-    """Dossier Frontmatter Contract parsed from knowledge/dossiers/<TICKER>.md (PRD v1.6.1)."""
+    """Dossier Frontmatter Contract parsed from knowledge/dossiers/<TICKER>.md (PRD v1.6–v1.8)."""
 
     symbol: str
     asset_track: str = "SATELLITE_STOCK"
@@ -138,10 +139,20 @@ class DossierSummary(BaseModel):
     window_locked_in_dossier: bool = False
     primary_gate_metric: str = ""
     percentile_confidence: str = "MISSING"
+    deep_buy_low_price: Decimal | None = None
     buy_zone_price: Decimal | None = None
+    starter_buy_price: Decimal | None = None
+    fair_value_mid_price: Decimal | None = None
+    fair_value_high_price: Decimal | None = None
+    trim_zone_price: Decimal | None = None
+    estimated_5y_irr_pct: Decimal | None = None
     business_cyclicality: str = ""
     circuit_breaker_flags: list[str] = Field(default_factory=list)
     unfreeze_conditions: list[UnfreezeCondition] = Field(default_factory=list)
+    kill_criteria_triggered: bool = False
+    kill_criteria_reasons: list[str] = Field(default_factory=list)
+    industry_slug: str = ""
+    initial_target_weight_pct: Decimal | None = None
     research_signal: str = ""
     last_reviewed: date | None = None
     valid_until: date | None = None
@@ -179,6 +190,8 @@ class IndustryTrackSummary(BaseModel):
     slug: str
     name: str
     status: str = "active"
+    trend_regime: str = "UNKNOWN"
+    one_line_trend: str = ""
     started_at: date | None = None
     next_review_after: date | None = None
     etf_proxies: list[str] = Field(default_factory=list)
@@ -192,3 +205,4 @@ class KnowledgeContext(BaseModel):
     woken_overrides: list[OverrideEvaluation] = Field(default_factory=list)
     review_triggers: list[ReviewTrigger] = Field(default_factory=list)
     dossier_summaries: dict[str, DossierSummary] = Field(default_factory=dict)
+    industry_tracks: dict[str, IndustryTrackSummary] = Field(default_factory=dict)

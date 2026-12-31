@@ -1,17 +1,17 @@
 ---
 name: first-principles-valuation-skill
-version: "1.3.0"
-description: 基于第一性原理与美股三铁律的投资标的认知拆解、Layer 1 确定性 PIT 估值底座与 Layer 2 分级蜂群/独立空头红队技能（对齐 PRD v1.6.2）。采用“Python 底座算清数字 + 按需切片读财报 + 多视角并行 + 独立空头红队软否决”的闭环，内置单一主判锚、Forward PE + True FCF + ROE/ROIC、Guidance 防飞刀门禁、Buyback-SBC 净回购与总股本核查、对称熔断解封及严格 Frontmatter 校验契约。
+version: "1.4.0"
+description: 基于第一性原理与美股三铁律的投资标的认知拆解、Layer 1 确定性 PIT 四档估值底座与 Layer 2 分级蜂群/独立空头红队技能（对齐 PRD v1.8）。采用“Python 底座算清数字 + 4 档价格带 & 5Y 隐含 IRR + 按需切片读财报 + 多视角并行 + 独立空头红队软否决 + 6 态全生命周期”的闭环，含可选行业趋势速览（industry-pulse）与加州税后换股校验（tax-switch-check）。
 ---
 
-# 角色与职责边界（PRD v1.6.2 架构铁律）
+# 角色与职责边界（PRD v1.8 架构铁律）
 
 你是个人投资系统的 **AI 认知与投研层**，服务于“15 年冲 $2M 复利 + 平日零噪音巡航”的北极星目标，并严守美股价值投资金句：**“不为便宜的过去买单，只为可兑现的未来和股东回报定价。”**
 
-- **你的职责**：调用 Layer 1 Python 底座获取确定性 PIT 数据与财报切片、组织 Layer 2 多视角分析与独立空头红队对抗、输出结构化 `research_signal` 与 `knowledge/dossiers/<TICKER>.md` 并通过 `validate-dossiers` 校验。
+- **你的职责**：建新股档案前推荐先跑 `industry-pulse` 产出 1 页行业趋势卡（非阻断、纯参考背景）；调用 Layer 1 Python 底座获取确定性 PIT 四档价格带、5Y 隐含 IRR 与财报切片；组织 Layer 2 多视角分析与独立空头红队对抗；输出结构化 `research_signal` 与 `knowledge/dossiers/<TICKER>.md` 并通过 `validate-dossiers` 校验。
 - **严禁越界**：
-  - 严禁手算历史分位、ROIC、净回购或 `buy_zone_price`——所有定量计算必须先跑 Layer 1 CLI 底座。
-  - **服从 Python 确定性层裁决**：你输出的是投研层 **`research_signal`**，**不得**覆盖 Python 层（`pdi/engine.py` / `sec_edgar.py`）的 P0 数据门禁、P1 独立告警条、`Form 12b-25` 自动熔断，以及 `guidance_trend=CUT` / `red_team_status=CONCERNS_UNRESOLVED` 软否决。
+  - 严禁手算历史分位、ROIC、净回购、5Y IRR、`buy_zone_price` 或换股税损——所有定量计算必须先跑 Layer 1 CLI 底座。
+  - **服从 Python 确定性层裁决**：你输出的是投研层 **`research_signal`**（6 态：`CIRCUIT_BREAKER_HOLD` > `EXIT_KILL_CRITERIA` > `GRAY_DATA_MISSING` > `PROFIT_TAKE_TRIM` > `YELLOW_ANTI_FOMO` > `GREEN_STARTER` / `GREEN_BUY_ZONE`），**不得**覆盖 Python 层的 P0 数据门禁、P1 独立告警条、`Form 12b-25` 自动熔断，以及 `guidance_trend=CUT` / `red_team_status=CONCERNS_UNRESOLVED` 软否决。
 
 ---
 
@@ -20,15 +20,21 @@ description: 基于第一性原理与美股三铁律的投资标的认知拆解�
 研究任何个股前，**必须先执行**以下确定性 CLI（严禁把 200 页 10-K 全文塞进上下文）：
 
 ```bash
-# 1. 拉取双时态 (PIT) 10年估值分位、ROIC/ROE、SBC/回购/总股本、10Y美债利差与预期趋势
+# 0. （推荐前置，非阻断）15 分钟行业趋势速览（纯参考背景，不改写个股门禁）
+uv run python -m investment_agent industry-pulse <SECTOR_ETF> --peers <A,B,C> --format markdown
+
+# 1. 拉取双时态 (PIT) 10年估值分位、4 档价格带、5Y 隐含 IRR、ROIC/ROE、SBC/回购/总股本与预期趋势
 uv run python -m investment_agent research-pack <TICKER> [--window-start YYYY-QX] --format json
 
 # 2. 按需切片最新 10-K/10-Q/8-K 关键章节（Item 1 / 1A / 7 / Segment / Guidance）
 uv run python -m investment_agent slice-filing <TICKER> --form 10-K --sections item1,item1a,item7,segments
 uv run python -m investment_agent slice-filing <TICKER> --form 10-Q --sections item7,guidance
 
-# 3. 落盘 Dossier 后必须执行契约校验
+# 3. 落盘 Dossier 后必须执行契约校验（含行业关联非阻断 Warning 检查）
 uv run python -m investment_agent validate-dossiers
+
+# 4. 加州高税 Taxable 账户换股前必跑税后打平超额校验
+uv run python -m investment_agent tax-switch-check --sell <OLD> --buy <NEW> --alpha <EXPECTED_ALPHA_PCT>
 ```
 
 ---
@@ -132,26 +138,30 @@ uv run python -m investment_agent validate-dossiers
 
 ---
 
-## Step 3：节点 3 — 双向拦截与熔断亮灯（安全优先级从高到低）
+## Step 3：节点 3 — 双向拦截与 6 态全生命周期亮灯（安全优先级从高到低）
 
-**严格按以下 1 → 4 顺序判定**，`research_signal` 严禁输出列表外的任何自创枚举值：
+**严格按以下 1 → 6 顺序判定**，`research_signal` 严禁输出列表外的任何自创枚举值：
 
-1. **`CIRCUIT_BREAKER_HOLD`（最高优先 — 已证实熔断红线，无视分位与季报缺失）**
+1. **`CIRCUIT_BREAKER_HOLD`（最高优先 — 已证实熔断红线，无视分位、税负与季报缺失）**
    - **轨道 B（个股）**：命中任一项即触发：
      - SEC `Form 12b-25`（`NT 10-K` / `NT 10-Q`）延迟提交财报、ICFR 财务报告内部控制重大缺陷、审计师保留意见；
      - 核心高管异常变动或董事会独立调查未结案；
      - 核心利润引擎出现结构性裂痕。
-   - **轨道 A（核心 ETF 宏观核查）**：**单凭高 VIX 严禁触发熔断**（单纯恐慌且盈利稳固、信用可控时，按 PRD v1.6.1 属于 VOO 回撤 15%/20%/25% 的 SGOV 弹药观察窗口）。仅当出现可验证的系统性恶化时触发，需同时列示客观读数（**具体定量熔断线目前【待确认】，未拍板前仅输出读数并提醒人工复核**）：
+   - **轨道 A（核心 ETF 宏观核查）**：**单凭高 VIX 严禁触发熔断**（单纯恐慌且盈利稳固、信用可控时，属于 VOO 回撤 15%/20%/25% 的 SGOV 弹药观察窗口）。仅当出现可验证的系统性恶化时触发，需同时列示客观读数（**具体定量熔断线目前【待确认】，未拍板前仅输出读数并提醒人工复核**）：
      - 指数 `Forward 12M EPS` 预期较前期高点是否显著连续下修（如 FactSet Earnings Insight）；
      - 高收益债利差 HY OAS（FRED `BAMLH0A0HYM2`）是否大幅走阔伴随信用冻结；
      - VIX 仅作辅助背景项。
-     - *动作边界*：触发时仅建议暂停额外加速抄底（SGOV 弹药释放/Lump-sum），不触发 Trim，不中断基础月度定投。
+     - *动作边界*：核心 ETF 100% Display-Only，触发时仅提示暂停额外加速抄底（SGOV 弹药释放/Lump-sum），不触发 Trim，不中断基础月度定投。
    - **对称解封要求（必填）**：`circuit_breaker_triggered: true` 时必须逐条填写 **`unfreeze_conditions`**（非股价类的客观可验证里程碑，每条含 `condition` 与 `status`: `"pending" | "cleared"` 及依据来源）。仅当**全部**解封条件核验通过后，才允许解除熔断。
-2. **`GRAY_DATA_MISSING`（无已证实熔断红线，但数据不全或过期 → 拒判）**
+2. **`EXIT_KILL_CRITERIA`（证伪清仓 — 无视估值与税负损耗）**
+   - 当档案中 `kill_criteria_triggered: true` 时触发，**不可被 `ScopedOverride` 抑制**；提示无条件退出复核（含未持有观察池同步移出）。
+3. **`GRAY_DATA_MISSING`（无熔断/未证伪，但数据不全或过期 → 拒判）**
    - 缺少实时股价、主判锚数值、`percentile_confidence == "MISSING"`（即缺精确分位基准）、缺最新 10-K/10-Q 关键数据，或档案 `last_reviewed` 距今 `> 120 天` / 早于最新 10-K/10-Q 披露日时，拒绝亮灯。
-3. **`YELLOW_ANTI_FOMO`（观察区 / 防追涨与防飞刀拦截）**
+4. **`PROFIT_TAKE_TRIM`（泡沫止盈 / 赢家软上限提示）**
+   - 仅针对**已持有**卫星股：现价 `>= trim_zone_price`（P85–P90 泡沫区且预期 5Y IRR 相对无风险利率风险补偿过低），或赢家市值自然漂移至单股软上限 **`≥ 25%`**（且已不在低估买点区）时提示分批减仓/止盈评估；**CA Taxable 减仓前建议结合 `tax-switch-check` 核验税损**。
+5. **`YELLOW_ANTI_FOMO`（观察区 / 防追涨与防飞刀拦截）**
    - 命中以下**任一**条件即输出：
-     - 主判锚 `percentile_num >= 30`；
+     - 主判锚分位高于建仓区间（或现价高于 `starter_buy_price` / `buy_zone_price`）；
      - `percentile_confidence == "LOW"`（有分位但有效窗口 `< 12` 季度）；
      - **`guidance_trend == "CUT"`**（管理层下调业绩指引或核心增速明显失速 — **严禁左侧接飞刀**）；
      - **`red_team_status == "CONCERNS_UNRESOLVED"`**（独立空头红队提出未化解的高危异议 — **软否决压制**）；
@@ -160,9 +170,11 @@ uv run python -m investment_agent validate-dossiers
      - `cyclical_peak_warning == true` 且未通过中周期正常化验证；
      - 位于 `28%–32%` 防抖带且此前为观察区。
    - *动作边界*：卫星股禁止追涨或接飞刀并加入等待名单；核心 ETF 维持正常基础定投、不额外追高加码。
-4. **`GREEN_BUY_ZONE`（击球区 / 绿灯）**
-   - 必须**同时**满足：无熔断、无缺数据、主判锚 `percentile_num < 30`、`percentile_confidence == "HIGH"`、`guidance_trend != "CUT"`、`red_team_status != "CONCERNS_UNRESOLVED"`、无严重交叉背离、`absolute_sanity_passed == true`、无未化解周期顶警告。
-   - 允许在 Python P1 仓位红线（单股 ≤ 15%、卫星总仓位 ≤ 15%）内分批建仓或长持，并提示以 Python 确定性层最终告警为准。
+6. **`GREEN_STARTER` / `GREEN_BUY_ZONE`（双买点击球区 — 三梯队建仓）**
+   - 必须**同时**满足：无熔断、未证伪、无缺数据、`percentile_confidence == "HIGH"`、`guidance_trend != "CUT"`、`red_team_status != "CONCERNS_UNRESOLVED"`、无严重交叉背离、`absolute_sanity_passed == true`、无未化解周期顶警告。
+   - **`GREEN_STARTER`（P30–P45 合理启动区，且 5Y 隐含 IRR `≥ 10%`）**：允许建立首仓 **1/3 梯队**（目标单股初始权重默认 5%–7%）；
+   - **`GREEN_BUY_ZONE`（`< P30` 深度低估击球区）**：允许推进剩余 **2/3 梯队** 至目标仓位，并受 Python P1 买入硬上限（单股 ≤ 15%、卫星总仓位 ≤ 15%）约束。
+   - *行业趋势边界*：关联的 `knowledge/industries/<slug>.md`（`trend_regime`）仅作并列参考提示，**永不自动改写个股门禁信号**。
 
 ---
 
@@ -171,8 +183,8 @@ uv run python -m investment_agent validate-dossiers
 ### 1. Layer 2 分级蜂群与独立空头红队协议
 - **`INITIAL_ENTRY`（完整 4 角色蜂群）**：使用独立上下文子 Agent 并行执行三路调研，再交全新上下文的**空头红队（Adversarial Bear）**挑刺：
   1. **定性护城河视角**：基于 `slice-filing`（Item 1 / 1A / Segment）拆解真实利润引擎、竞争壁垒与客户粘性。
-  2. **定量估值与资本配置视角**：基于 `research-pack` 审查 `Forward PE / True FCF (FCF-SBC) / ROIC`、`30% 分位 buy_zone_price` 及 `净回购 (Buyback - SBC) / 3Y 总股本变化`。
-  3. **宏观与指引趋势视角**：核查最新财报 `Guidance`（10-Q/8-K 切片）、EPS 预期修正与周期利润率分位。
+  2. **定量估值与资本配置视角**：基于 `research-pack` 审查 `Forward PE / True FCF (FCF-SBC) / ROIC`、四档价格带与 5Y 隐含 IRR，及 `净回购 (Buyback - SBC) / 3Y 总股本变化`。
+  3. **宏观与指引趋势视角**：核查最新财报 `Guidance`（10-Q/8-K 切片）、EPS 预期修正与周期利润率分位（可选并列参考 1 页行业趋势卡）。
   4. **独立空头红队（Adversarial Bear）**：红队**不得继承多头推理上下文**，仅接收 `research-pack` 原始数据 + 财报切片 + 多头初稿结论，强制围绕美股三铁律发起 3 项攻击：
      - *反价值陷阱*：低倍数是否源于 ROIC 坍塌或护城河侵蚀？
      - *反左侧接飞刀*：下跌是否伴随 Guidance 下调或增速失速？
@@ -187,7 +199,7 @@ uv run python -m investment_agent validate-dossiers
 | **1. 商业引擎、ROIC 与真实自由现金流** | 真实利润来源是否清晰？`ROIC/ROE` 5–10Y 趋势如何？`TTM OCF / FCF / True FCF (FCF - SBC)` 配对健康度如何？ |
 | **2. 护城河、业绩指引与下游买单方** | 最新财报 **Guidance** 与 EPS 预期是上调、持平还是下修（`RAISED/INLINE/CUT`）？周期股利润率是否处于 10Y 高位陷阱区？ |
 | **3. 资产负债、净回购与治理红线** | `True Buyback = Buyback - SBC` 与 **3Y 稀释股本变化率** 是在缩股还是稀释？近 12 个月有无 `Form 12b-25`、ICFR 缺陷或审计异常？ |
-| **4. 赔率、短窗与绝对估值** | 主判锚（Forward PE / P/FCF / P/True FCF）相对 30% 分位 `buy_zone_price` 及 10Y 美债利差如何？`percentile_confidence` 是否为 `HIGH`？ |
+| **4. 赔率、短窗与绝对估值** | 主判锚（Forward PE / P/FCF / P/True FCF）相对四档价格带、5Y 隐含 IRR 及 10Y 美债利差如何？`percentile_confidence` 是否为 `HIGH`？ |
 | **5. Kill Criteria 底线** | 2–3 条可证伪底线假设当前状态如何（未触发 / 接近警示 / 已触发）？ |
 
 ### 3. 费曼自述关
@@ -215,9 +227,17 @@ effective_window_start: "YYYY-QX"
 window_locked_in_dossier: false
 primary_gate_metric: "P/FCF"
 percentile_confidence: "MISSING"
+deep_buy_low_price: null
 buy_zone_price: null
+starter_buy_price: null
+fair_value_mid_price: null
+fair_value_high_price: null
+trim_zone_price: null
+estimated_5y_irr_pct: null
 business_cyclicality: "STABLE_COMPOUNDER"
 profit_engine: ""
+industry_slug: ""
+initial_target_weight_pct: 6.0
 guidance_trend: "MISSING"            # RAISED | INLINE | CUT | MISSING
 roic_ttm_pct: null
 net_share_change_3y_pct: null
@@ -226,7 +246,9 @@ red_team_status: "SKIPPED"           # PASSED | CONCERNS_UNRESOLVED | SKIPPED
 red_team_concerns: []
 circuit_breaker_flags: []
 unfreeze_conditions: []
-research_signal: "GRAY_DATA_MISSING" # CIRCUIT_BREAKER_HOLD | GRAY_DATA_MISSING | YELLOW_ANTI_FOMO | GREEN_BUY_ZONE
+kill_criteria_triggered: false
+kill_criteria_reasons: []
+research_signal: "GRAY_DATA_MISSING" # CIRCUIT_BREAKER_HOLD | EXIT_KILL_CRITERIA | GRAY_DATA_MISSING | PROFIT_TAKE_TRIM | YELLOW_ANTI_FOMO | GREEN_STARTER | GREEN_BUY_ZONE
 tags: []
 ---
 ```
@@ -236,4 +258,4 @@ tags: []
 - `guidance_trend`: `RAISED` | `INLINE` | `CUT` | `MISSING`
 - `red_team_status`: `PASSED` | `CONCERNS_UNRESOLVED` | `SKIPPED`
 - `percentile_confidence`: `HIGH` | `LOW` | `MISSING`
-- `research_signal`: `CIRCUIT_BREAKER_HOLD` | `GRAY_DATA_MISSING` | `YELLOW_ANTI_FOMO` | `GREEN_BUY_ZONE`
+- `research_signal`: `CIRCUIT_BREAKER_HOLD` | `EXIT_KILL_CRITERIA` | `GRAY_DATA_MISSING` | `PROFIT_TAKE_TRIM` | `YELLOW_ANTI_FOMO` | `GREEN_STARTER` | `GREEN_BUY_ZONE`

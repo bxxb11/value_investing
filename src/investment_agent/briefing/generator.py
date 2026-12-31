@@ -92,13 +92,20 @@ def _select_core_symbols(
 
 
 def _action_badge_style(rec: PDIRecommendation) -> tuple[str, str]:
-    """Return (background_hex, text_hex) for a 4-state satellite gate or ETF action pill."""
+    """Return (background_hex, text_hex) for a 6-state satellite gate or ETF action pill."""
     if rec.satellite_gate is not None:
         if rec.satellite_gate == SatelliteGateStatus.GREEN_BUY_ZONE:
             return "#DCFCE7", "#166534"
+        if rec.satellite_gate == SatelliteGateStatus.GREEN_STARTER:
+            return "#ECFDF5", "#047857"
         if rec.satellite_gate == SatelliteGateStatus.YELLOW_ANTI_FOMO:
             return "#FEF3C7", "#92400E"
-        if rec.satellite_gate == SatelliteGateStatus.CIRCUIT_BREAKER_HOLD:
+        if rec.satellite_gate == SatelliteGateStatus.PROFIT_TAKE_TRIM:
+            return "#FFEDD5", "#C2410C"
+        if rec.satellite_gate in {
+            SatelliteGateStatus.CIRCUIT_BREAKER_HOLD,
+            SatelliteGateStatus.EXIT_KILL_CRITERIA,
+        }:
             return "#FEE2E2", "#991B1B"
         return "#E2E8F0", "#475569"  # GRAY_DATA_MISSING
     if rec.action == PDIAction.STRONG_BUY:
@@ -120,6 +127,13 @@ def _concise_rec_note(rec: PDIRecommendation) -> str:
 
     suffix_parts: list[str] = []
     if rec.satellite_gate is not None:
+        band = rec.compact_valuation_band
+        if band:
+            suffix_parts.append(band)
+        if rec.sizing_hint:
+            suffix_parts.append(rec.sizing_hint)
+        if rec.industry_trend_regime:
+            suffix_parts.append(f"行业:{rec.industry_trend_regime}")
         if rec.percentile_confidence:
             suffix_parts.append(f"置信:{rec.percentile_confidence}")
         if rec.unfreeze_conditions:
@@ -326,7 +340,7 @@ def _render_shield_html(shield_plan: ShieldDeploymentPlan | None) -> str:
 def _render_index_valuations_html(
     valuations: list[IndexValuationSnapshot] | None,
 ) -> str:
-    """Render compact standalone broad-index valuation thermometer card (display-only)."""
+    """Render compact standalone Core ETF valuation thermometer card (100% display-only)."""
     if not valuations:
         return ""
 
@@ -345,10 +359,10 @@ def _render_index_valuations_html(
         else:
             pill_bg, pill_fg, bar_color = "#E2E8F0", "#475569", "#94A3B8"
 
-        pe_str = f"{item.pe_ttm:.2f}" if item.pe_ttm is not None else "N/A"
-        if item.pe_percentile_pct is not None:
-            pct_str = f"{item.pe_percentile_pct:.1f}%"
-            bar_width = min(max(float(item.pe_percentile_pct), 0.0), 100.0)
+        eff_pct = item.effective_percentile_pct
+        if eff_pct is not None:
+            pct_str = f"{eff_pct:.1f}%"
+            bar_width = min(max(float(eff_pct), 0.0), 100.0)
             bar_html = (
                 '<div style="background:#E2E8F0;border-radius:999px;height:6px;'
                 'width:100%;overflow:hidden;margin:6px 0 4px 0;">'
@@ -359,7 +373,29 @@ def _render_index_valuations_html(
             pct_str = "N/A"
             bar_html = ""
 
+        if item.valuation_method == "dividend_yield_percentile":
+            yld_str = (
+                f"{item.dividend_yield_ttm_pct:.2f}%"
+                if item.dividend_yield_ttm_pct is not None
+                else "N/A"
+            )
+            metric_html = (
+                f'TTM 股息率 <strong style="font-size:14px;color:#0F172A;">'
+                f'{escape(yld_str)}</strong>'
+                f' &nbsp;·&nbsp; 估值分位 <strong style="color:{pill_fg};">'
+                f'{escape(pct_str)}</strong>'
+            )
+        else:
+            pe_str = f"{item.pe_ttm:.2f}" if item.pe_ttm is not None else "N/A"
+            metric_html = (
+                f'TTM P/E <strong style="font-size:14px;color:#0F172A;">{escape(pe_str)}</strong>'
+                f' &nbsp;·&nbsp; 历史分位 <strong style="color:{pill_fg};">'
+                f'{escape(pct_str)}</strong>'
+            )
+
         sub_parts: list[str] = []
+        if item.compact_price_band:
+            sub_parts.append(item.compact_price_band)
         if item.pb is not None:
             pb_txt = f"PB {item.pb:.2f}"
             if item.pb_percentile_pct is not None:
@@ -367,7 +403,12 @@ def _render_index_valuations_html(
             sub_parts.append(pb_txt)
         if item.fetch_error:
             sub_parts.append(item.fetch_error)
-        sub_line = " · ".join(sub_parts) if sub_parts else "蛋卷指数估值"
+        default_src = (
+            "股息率分位"
+            if item.valuation_method == "dividend_yield_percentile"
+            else "蛋卷指数估值"
+        )
+        sub_line = " · ".join(sub_parts) if sub_parts else default_src
 
         cells.append(
             '<td width="50%" valign="top" style="background:#F8FAFC;border:1px solid #E2E8F0;'
@@ -380,31 +421,99 @@ def _render_index_valuations_html(
             'font-size:10px;font-weight:600;padding:2px 6px;border-radius:999px;">'
             f'{escape(zone)}</span></td>'
             '</tr></table>'
-            '<div style="margin-top:6px;font-size:12px;color:#334155;">'
-            f'TTM P/E <strong style="font-size:14px;color:#0F172A;">{escape(pe_str)}</strong>'
-            f' &nbsp;·&nbsp; 历史分位 <strong style="color:{pill_fg};">{escape(pct_str)}</strong>'
-            '</div>'
+            f'<div style="margin-top:6px;font-size:12px;color:#334155;">{metric_html}</div>'
             f'{bar_html}'
             f'<div style="font-size:10px;color:#64748B;">{escape(sub_line)}</div>'
             '</td>'
         )
 
-    date_badge = f"更新 {escape(max(dates))}" if dates else "蛋卷公开估值"
+    rows_html_parts: list[str] = []
+    for idx in range(0, len(cells), 2):
+        pair = cells[idx : idx + 2]
+        if len(pair) == 1:
+            pair.append('<td width="50%"></td>')
+        rows_html_parts.append(f'<tr>{"".join(pair)}</tr>')
+
+    date_badge = f"更新 {escape(max(dates))}" if dates else "公开估值"
     return (
         '<div style="background:#FFFFFF;border:1px solid #E2E8F0;border-left:4px solid #6366F1;'
         'border-radius:10px;padding:14px 16px;margin:12px 0;">'
         '<table width="100%" cellpadding="0" cellspacing="0" border="0"><tr>'
-        '<td style="font-size:14px;font-weight:700;color:#0F172A;">🌡️ 宽基指数估值温度计</td>'
+        '<td style="font-size:14px;font-weight:700;color:#0F172A;">'
+        '🌡️ 宽基指数估值温度计（Display-Only）</td>'
         f'<td align="right" style="font-size:11px;color:#64748B;">{date_badge}</td>'
         '</tr></table>'
         '<table width="100%" cellpadding="0" cellspacing="6" border="0" style="margin-top:6px;">'
-        f'<tr>{"".join(cells)}</tr></table>'
+        f'{"".join(rows_html_parts)}</table>'
         '<p style="margin:6px 0 0 0;font-size:11px;color:#64748B;line-height:1.5;'
         'background:#F8FAFC;padding:6px 10px;border-radius:6px;">'
         '💡 <strong>大白话说明：</strong>分位越低代表相对历史越便宜（&lt;30% 偏低 / '
-        '30%–70% 适中 / &gt;70% 偏高）。<strong>仅作市场冷热参考</strong>，'
+        '30%–70% 适中 / &gt;70% 偏高；SCHD/VXUS 为股息率反向分位）。'
+        '<strong>仅作市场冷热参考</strong>，'
         '绝不因高估卖出核心 ETF，也不改变纯欠配定投与 SGOV 护盾纪律。'
         '</p>'
+        '</div>'
+    )
+
+
+def _render_watchlist_html(
+    pdi_result: PDIRunResult,
+    *,
+    observation_mode: bool = False,
+) -> str:
+    """Render compact watchlist vigil card for unheld satellite dossiers (PRD v1.8)."""
+    wl_recs = [r for r in pdi_result.recommendations if r.is_watchlist]
+    if not wl_recs:
+        return ""
+
+    rows_html: list[str] = []
+    for rec in wl_recs:
+        px_str = _fmt_usd(rec.current_price) if rec.current_price > Decimal("0") else "N/A"
+        if observation_mode:
+            badge = (
+                '<span style="background:#F1F5F9;color:#475569;font-size:11px;'
+                'padding:2px 7px;border-radius:999px;">观察暂停</span>'
+            )
+        else:
+            bg, fg = _action_badge_style(rec)
+            badge = (
+                f'<span style="background:{bg};color:{fg};font-size:11px;font-weight:600;'
+                f'padding:2px 7px;border-radius:999px;white-space:nowrap;">'
+                f'{escape(rec.display_signal)}</span>'
+            )
+        band_str = rec.compact_valuation_band or "—"
+        ind_str = rec.industry_trend_regime or "—"
+        hint_str = rec.sizing_hint or rec.conflict_resolution_note or "持续跟踪"
+        if len(hint_str) > 60:
+            hint_str = hint_str[:57] + "..."
+        rows_html.append(
+            '<tr style="border-bottom:1px solid #F1F5F9;">'
+            f'<td style="padding:7px 4px;font-size:12px;font-weight:700;color:#0F172A;">'
+            f'{escape(rec.symbol)}</td>'
+            f'<td style="padding:7px 4px;font-size:12px;color:#334155;text-align:right;">'
+            f'{escape(px_str)}</td>'
+            f'<td style="padding:7px 4px;text-align:center;">{badge}</td>'
+            f'<td style="padding:7px 4px;font-size:10px;color:#475569;">{escape(band_str)}</td>'
+            f'<td style="padding:7px 4px;font-size:10px;color:#6366F1;">{escape(ind_str)}</td>'
+            f'<td style="padding:7px 4px;font-size:10px;color:#475569;">{escape(hint_str)}</td>'
+            '</tr>'
+        )
+
+    return (
+        '<div style="background:#FFFFFF;border:1px solid #E2E8F0;border-left:4px solid #0EA5E9;'
+        'border-radius:10px;padding:14px 16px;margin:12px 0;">'
+        '<div style="font-size:14px;font-weight:700;color:#0F172A;margin-bottom:8px;">'
+        '🔭 观察池守夜（Watchlist — 已建档未持仓）</div>'
+        '<table width="100%" cellpadding="0" cellspacing="0" border="0">'
+        '<thead><tr style="border-bottom:1px solid #E2E8F0;color:#64748B;font-size:11px;">'
+        '<th align="left" style="padding:5px 4px;">代码</th>'
+        '<th align="right" style="padding:5px 4px;">现价</th>'
+        '<th align="center" style="padding:5px 4px;">门禁</th>'
+        '<th align="left" style="padding:5px 4px;">四档价格带</th>'
+        '<th align="left" style="padding:5px 4px;">行业(参考)</th>'
+        '<th align="left" style="padding:5px 4px;">建议</th>'
+        '</tr></thead>'
+        f'<tbody>{"".join(rows_html)}</tbody></table>'
         '</div>'
     )
 
@@ -1495,11 +1604,21 @@ def generate_daily_briefing(
         for rec in pdi_result.recommendations
         if rec.satellite_gate == SatelliteGateStatus.CIRCUIT_BREAKER_HOLD
     ]
+    kill_exits = [
+        rec
+        for rec in pdi_result.recommendations
+        if rec.satellite_gate == SatelliteGateStatus.EXIT_KILL_CRITERIA
+    ]
+    trim_signals = [
+        rec
+        for rec in pdi_result.recommendations
+        if rec.satellite_gate == SatelliteGateStatus.PROFIT_TAKE_TRIM
+    ]
     core_green_buys = [
         rec
         for rec in pdi_result.recommendations
-        if rec.symbol.upper() in core_set
-        and rec.satellite_gate == SatelliteGateStatus.GREEN_BUY_ZONE
+        if (rec.symbol.upper() in core_set or rec.is_watchlist)
+        and rec.is_buy_signal
         and not rec.active_override_id
         and rec.symbol.upper() not in suppressed_syms
     ]
@@ -1508,6 +1627,8 @@ def generate_daily_briefing(
         (not observation_mode)
         and (
             circuit_breakers
+            or kill_exits
+            or trim_signals
             or core_green_buys
             or pdi_result.drawdown_review_triggered
             or woken_overrides
@@ -1565,6 +1686,12 @@ def generate_daily_briefing(
         if circuit_breakers:
             cb_syms = "/".join(r.symbol for r in circuit_breakers)
             reasons_short.append(f"{cb_syms} 熔断告警")
+        if kill_exits:
+            kc_syms = "/".join(r.symbol for r in kill_exits)
+            reasons_short.append(f"{kc_syms} 证伪清仓")
+        if trim_signals:
+            tr_syms = "/".join(r.symbol for r in trim_signals)
+            reasons_short.append(f"{tr_syms} 止盈减仓")
         if core_green_buys:
             syms = "/".join(r.symbol for r in core_green_buys)
             reasons_short.append(f"{syms} 绿灯买区")
@@ -1682,6 +1809,7 @@ def generate_daily_briefing(
         core_etfs,
         observation_mode=observation_mode,
     )
+    watchlist_html = _render_watchlist_html(pdi_result, observation_mode=observation_mode)
     overrides_html = _render_active_overrides_html(knowledge_context, pdi_result)
     knowledge_notes_html = _render_knowledge_notes_html(knowledge_context, core_symbols)
     dca_html = _render_dca_and_progress_html(dca_plan, rebalance_report)
@@ -1704,6 +1832,7 @@ def generate_daily_briefing(
         f'{shield_html}'
         f'{index_val_html}'
         f'{core_html}'
+        f'{watchlist_html}'
         f'{overrides_html}'
         f'{knowledge_notes_html}'
         f'{dca_html}'
@@ -1741,13 +1870,24 @@ def generate_daily_briefing(
 
     if index_valuations:
         text_lines.append("")
-        text_lines.append("宽基指数估值温度计（仅作参考，不改变定投与护盾纪律）：")
+        text_lines.append("宽基指数估值温度计（Display-Only，仅作参考，不改变定投与护盾纪律）：")
         for iv in index_valuations:
-            pe_t = f"{iv.pe_ttm:.2f}" if iv.pe_ttm is not None else "N/A"
-            pct_t = f"{iv.pe_percentile_pct:.1f}%" if iv.pe_percentile_pct is not None else "N/A"
+            eff_p = iv.effective_percentile_pct
+            pct_t = f"{eff_p:.1f}%" if eff_p is not None else "N/A"
+            if iv.valuation_method == "dividend_yield_percentile":
+                yld_t = (
+                    f"{iv.dividend_yield_ttm_pct:.2f}%"
+                    if iv.dividend_yield_ttm_pct is not None
+                    else "N/A"
+                )
+                metric_txt = f"TTM 股息率 {yld_t}"
+            else:
+                pe_t = f"{iv.pe_ttm:.2f}" if iv.pe_ttm is not None else "N/A"
+                metric_txt = f"TTM P/E {pe_t}"
+            band_txt = f" | {iv.compact_price_band}" if iv.compact_price_band else ""
             text_lines.append(
-                f"- {iv.name} ({iv.etf_symbol}): TTM P/E {pe_t} | "
-                f"历史分位 {pct_t} [{iv.temperature_zone}]"
+                f"- {iv.name} ({iv.etf_symbol}): {metric_txt} | "
+                f"历史分位 {pct_t} [{iv.temperature_zone}]{band_txt}"
             )
 
     text_lines.extend(_build_accounts_breakdown_text(snapshot))

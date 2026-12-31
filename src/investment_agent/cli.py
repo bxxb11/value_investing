@@ -115,9 +115,12 @@ from investment_agent.strategy import (
     route_monthly_dca,
 )
 from investment_agent.tax import (
+    HoldingTerm,
     RobinhoodTaxReport,
     analyze_robinhood_taxes,
+    evaluate_tax_switch,
     format_tax_report_markdown,
+    format_tax_switch_markdown,
 )
 
 
@@ -940,14 +943,49 @@ def _evaluate_portfolio_context(
         )
         rebalance_report = check_rebalance_5_25(decision_snapshot, constitution)
 
+    overrides = store.load_overrides()
+    dossiers = store.load_dossiers()
+    industries_by_slug = {track.slug: track for track in store.load_industries()}
+
+    held_syms = {pos.symbol.upper() for pos in decision_snapshot.positions}
+    etf_sleeve_syms: set[str] = set()
+    if constitution.allocation_strategy is not None:
+        from investment_agent.config.constitution import SleeveRole
+
+        for s_sym, s_cfg in constitution.allocation_strategy.resolved_sleeves().items():
+            if s_cfg.role in {SleeveRole.CORE_ETF, SleeveRole.SHIELD}:
+                etf_sleeve_syms.add(s_sym.upper())
+                etf_sleeve_syms.update(p.upper() for p in s_cfg.proxy_symbols)
+    watchlist_syms = sorted(
+        sym
+        for sym, dos in dossiers.items()
+        if sym not in held_syms
+        and sym not in etf_sleeve_syms
+        and dos.asset_track.strip().upper() == "SATELLITE_STOCK"
+    )
+
     active_edgar = (
         edgar_client
         if edgar_client is not None
         else (SecEdgarClient() if use_live_prices else None)
     )
     fundamentals_by_symbol = _fetch_equity_fundamentals(decision_snapshot, active_edgar)
-    overrides = store.load_overrides()
-    dossiers = store.load_dossiers()
+    watchlist_prices: dict[str, Decimal] = {}
+    if watchlist_syms and use_live_prices:
+        wl_provider = market_provider or YFinanceMarketDataProvider()
+        wl_fetched = wl_provider.fetch_latest_prices(watchlist_syms)
+        watchlist_prices = {mp.symbol.upper(): mp.close_price for mp in wl_fetched}
+        if active_edgar is not None:
+            for w_sym in watchlist_syms:
+                if w_sym not in fundamentals_by_symbol:
+                    try:
+                        summary = active_edgar.fetch_fundamental_summary(
+                            w_sym,
+                            reference_date=decision_snapshot.as_of.date(),
+                        )
+                        fundamentals_by_symbol[w_sym] = summary
+                    except Exception:
+                        continue
 
     pdi_result = evaluate_portfolio_decisions(
         decision_snapshot,
@@ -958,6 +996,8 @@ def _evaluate_portfolio_context(
         sector_by_symbol=sectors,
         fundamentals_by_symbol=fundamentals_by_symbol or None,
         overrides=overrides,
+        watchlist_prices=watchlist_prices or None,
+        industries_by_slug=industries_by_slug or None,
     )
     if (
         persist_side_effects
@@ -1571,6 +1611,98 @@ def _cmd_tax_report(
     return 0
 
 
+def _cmd_tax_switch_check(
+    *,
+    config_path: Path,
+    samples_dir: Path,
+    source: str,
+    sell_symbol: str,
+    buy_symbol: str,
+    expected_annual_alpha_pct: Decimal,
+    quantity: Decimal | None,
+    current_price: Decimal | None,
+    avg_cost: Decimal | None,
+    holding_term: str | None,
+    horizon_years: int | None,
+    baseline_old_return_pct: Decimal,
+    output_format: str,
+    repo: SupabasePortfolioRepository | None = None,
+) -> int:
+    constitution = load_constitution(config_path)
+    snapshot: PortfolioSnapshot | None = None
+    rh_txs: list[Transaction] | None = None
+
+    needs_snapshot = quantity is None or current_price is None or avg_cost is None
+    if needs_snapshot or holding_term is None:
+        active_repo = repo if repo is not None else _build_supabase_repo()
+        active = set(constitution.confirmed_baseline.active_brokers)
+        if source in {"auto", "supabase"} and active_repo is not None:
+            persisted = active_repo.latest_snapshot(
+                passed_only=True,
+                active_brokers=sorted(active),
+            )
+            if persisted is not None:
+                snapshot = persisted[1]
+                if holding_term is None:
+                    if hasattr(active_repo, "list_all_transactions"):
+                        rh_txs = active_repo.list_all_transactions(broker="robinhood")
+                    else:
+                        rh_txs = active_repo.list_transactions(limit=5000)
+            elif source == "supabase" and needs_snapshot:
+                print(
+                    "No valid persisted snapshot found in Supabase for active brokers.",
+                    file=sys.stderr,
+                )
+                return 1
+        elif source == "supabase" and needs_snapshot:
+            print(
+                "--source supabase requested, but SUPABASE_URL / SUPABASE_SERVICE_ROLE_KEY "
+                "are not configured.",
+                file=sys.stderr,
+            )
+            return 1
+
+        if snapshot is None and source in {"auto", "csv"}:
+            try:
+                snapshot = _resolve_snapshot_for_cli(
+                    constitution=constitution,
+                    samples_dir=samples_dir,
+                    source="csv",
+                )
+            except Exception:
+                snapshot = None
+        if rh_txs is None and holding_term is None and source in {"auto", "csv"}:
+            tx_path = samples_dir / "robinhood_transactions_sample.csv"
+            if tx_path.is_file():
+                rh_txs = parse_robinhood_transactions_csv(tx_path)
+
+    term_enum = HoldingTerm(holding_term) if holding_term else None
+    try:
+        result = evaluate_tax_switch(
+            sell_symbol=sell_symbol,
+            buy_symbol=buy_symbol,
+            expected_annual_alpha_pct=expected_annual_alpha_pct,
+            constitution=constitution,
+            snapshot=snapshot,
+            transactions=rh_txs,
+            quantity=quantity,
+            current_price=current_price,
+            avg_cost=avg_cost,
+            holding_term=term_enum,
+            horizon_years=horizon_years,
+            baseline_old_return_pct=baseline_old_return_pct,
+        )
+    except ValueError as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
+
+    if output_format == "json":
+        print(result.model_dump_json(indent=2))
+    else:
+        print(format_tax_switch_markdown(result))
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="invest-agent", description="Personal Investment Agent")
     subparsers = parser.add_subparsers(dest="command", required=True)
@@ -1997,6 +2129,58 @@ def build_parser() -> argparse.ArgumentParser:
         dest="output_format",
     )
 
+    tsw_p = subparsers.add_parser(
+        "tax-switch-check",
+        help="Evaluate CA Taxable after-tax breakeven hurdle for switching holdings (PRD v1.8).",
+    )
+    tsw_p.add_argument("--sell", required=True, dest="sell_symbol")
+    tsw_p.add_argument("--buy", required=True, dest="buy_symbol")
+    tsw_p.add_argument("--alpha", required=True, type=Decimal, dest="expected_alpha")
+    tsw_p.add_argument("--qty", type=Decimal, default=None, dest="quantity")
+    tsw_p.add_argument("--price", type=Decimal, default=None, dest="current_price")
+    tsw_p.add_argument("--avg-cost", type=Decimal, default=None, dest="avg_cost")
+    tsw_p.add_argument(
+        "--holding-term",
+        choices=["short_term", "long_term"],
+        default=None,
+        dest="holding_term",
+    )
+    tsw_p.add_argument("--horizon", type=int, default=None, dest="horizon_years")
+    tsw_p.add_argument(
+        "--old-return",
+        type=Decimal,
+        default=Decimal("8.0"),
+        dest="baseline_old_return",
+    )
+    tsw_p.add_argument("--source", choices=["auto", "csv", "supabase"], default="auto")
+    tsw_p.add_argument("--config", type=Path, default=Path("config/investment_constitution.yaml"))
+    tsw_p.add_argument("--samples-dir", type=Path, default=Path("data/samples"))
+    tsw_p.add_argument(
+        "--format",
+        choices=["markdown", "json"],
+        default="markdown",
+        dest="output_format",
+    )
+
+    ip_p = subparsers.add_parser(
+        "industry-pulse",
+        help="Generate a free-source 1-page industry trend scan (purely advisory, PRD v1.8).",
+    )
+    ip_p.add_argument("etf", help="Sector/industry ETF proxy ticker (e.g. XLY, SMH, IGV).")
+    ip_p.add_argument(
+        "--peers",
+        default="",
+        help="Comma-separated leader tickers for peer fundamentals & EPS revisions.",
+    )
+    ip_p.add_argument("--benchmark", default="VOO")
+    ip_p.add_argument("--as-of", type=date.fromisoformat, default=None)
+    ip_p.add_argument(
+        "--format",
+        choices=["markdown", "json"],
+        default="markdown",
+        dest="output_format",
+    )
+
     return parser
 
 
@@ -2396,15 +2580,21 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if args.command == "validate-dossiers":
         store = KnowledgeStore(args.knowledge_dir)
-        errors_by_file = store.validate_all_dossiers()
+        errors_by_file, warnings_by_file = store.validate_all_dossiers_with_warnings()
+        industry_errors = store.validate_all_industries()
         dossiers = store.load_dossiers()
+        industries = store.load_industries()
+        has_blocking = bool(errors_by_file or industry_errors)
         payload = {
-            "status": "INVALID" if errors_by_file else "VALID",
+            "status": "INVALID" if has_blocking else "VALID",
             "dossiers_checked": len(dossiers),
+            "industries_checked": len(industries),
             "errors": errors_by_file,
+            "industry_errors": industry_errors,
+            "warnings": warnings_by_file,
         }
         print(json.dumps(payload, indent=2, ensure_ascii=False))
-        return 1 if errors_by_file else 0
+        return 1 if has_blocking else 0
     if args.command == "tax-report":
         return _cmd_tax_report(
             config_path=args.config,
@@ -2419,6 +2609,40 @@ def main(argv: list[str] | None = None) -> int:
             live_prices=args.live_prices,
             output_format=args.output_format,
         )
+    if args.command == "tax-switch-check":
+        return _cmd_tax_switch_check(
+            config_path=args.config,
+            samples_dir=args.samples_dir,
+            source=args.source,
+            sell_symbol=args.sell_symbol,
+            buy_symbol=args.buy_symbol,
+            expected_annual_alpha_pct=args.expected_alpha,
+            quantity=args.quantity,
+            current_price=args.current_price,
+            avg_cost=args.avg_cost,
+            holding_term=args.holding_term,
+            horizon_years=args.horizon_years,
+            baseline_old_return_pct=args.baseline_old_return,
+            output_format=args.output_format,
+        )
+    if args.command == "industry-pulse":
+        from investment_agent.research import (
+            build_industry_pulse,
+            format_industry_pulse_markdown,
+        )
+
+        peers = [p.strip().upper() for p in args.peers.split(",") if p.strip()]
+        report = build_industry_pulse(
+            args.etf,
+            peers,
+            benchmark_symbol=args.benchmark,
+            as_of=args.as_of,
+        )
+        if args.output_format == "markdown":
+            print(format_industry_pulse_markdown(report))
+        else:
+            print(report.model_dump_json(indent=2))
+        return 0
     return 1
 
 

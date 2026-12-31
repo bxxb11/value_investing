@@ -214,16 +214,20 @@ def test_index_valuation_thermometer_rendering_and_graceful_fallback() -> None:
     from investment_agent.strategy.models import IndexValuationSnapshot
 
     offline_items = fetch_core_index_valuations(offline=True)
-    assert len(offline_items) == 2
-    assert offline_items[0].etf_symbol == "VOO"
+    assert len(offline_items) == 4
+    assert [i.etf_symbol for i in offline_items] == ["VOO", "QQQM", "SCHD", "VXUS"]
+    assert all(i.display_only is True for i in offline_items)
     assert offline_items[0].temperature_zone == "偏低"
-    assert offline_items[1].etf_symbol == "QQQM"
     assert offline_items[1].temperature_zone == "偏低"
+    assert offline_items[2].valuation_method == "dividend_yield_percentile"
+    assert offline_items[3].valuation_method == "dividend_yield_percentile"
+    assert all(i.compact_price_band for i in offline_items)
 
     html = _render_index_valuations_html(offline_items)
-    assert "🌡️ 宽基指数估值温度计" in html
+    assert "🌡️ 宽基指数估值温度计（Display-Only）" in html
     assert "标普500" in html and "VOO" in html
     assert "纳指100" in html and "QQQM" in html
+    assert "SCHD" in html and "VXUS" in html
     assert "绝不因高估卖出核心 ETF" in html
 
     # Graceful N/A fallback when fetch fails
@@ -237,4 +241,51 @@ def test_index_valuation_thermometer_rendering_and_graceful_fallback() -> None:
     html_fail = _render_index_valuations_html([failed])
     assert "N/A" in html_fail
     assert "拉取失败: URLError" in html_fail
+
+
+def test_dividend_yield_bands_inverted_percentile() -> None:
+    from datetime import date, timedelta
+
+    from investment_agent.data_sources.market_data import (
+        compute_dividend_yield_bands_from_series,
+    )
+
+    start = date(2020, 1, 1)
+    # Build 6 years of weekly points with steady $1.00 quarterly dividend ($4.00/yr)
+    # Price drops at the end => dividend yield spikes => cheap ("偏低")
+    cheap_series: list[tuple[date, Decimal, Decimal]] = []
+    expensive_series: list[tuple[date, Decimal, Decimal]] = []
+    for i in range(312):
+        d = start + timedelta(days=i * 7)
+        div = Decimal("1.00") if i % 13 == 0 else Decimal("0")
+        base_px = Decimal("80") + Decimal(i % 20) * Decimal("2")  # 80..118
+        cheap_px = Decimal("70") if i >= 308 else base_px
+        expensive_px = Decimal("150") if i >= 308 else base_px
+        cheap_series.append((d, cheap_px, div))
+        expensive_series.append((d, expensive_px, div))
+
+    snap_cheap = compute_dividend_yield_bands_from_series(
+        cheap_series, etf_symbol="SCHD", name="红利ETF"
+    )
+    assert snap_cheap.valuation_method == "dividend_yield_percentile"
+    assert snap_cheap.display_only is True
+    assert snap_cheap.effective_percentile_pct is not None
+    assert snap_cheap.effective_percentile_pct < Decimal("30")
+    assert snap_cheap.temperature_zone == "偏低"
+    assert snap_cheap.cheap_upper_price is not None
+    assert snap_cheap.fair_mid_price is not None
+    assert snap_cheap.expensive_lower_price is not None
+    assert (
+        snap_cheap.cheap_upper_price
+        < snap_cheap.fair_mid_price
+        < snap_cheap.expensive_lower_price
+    )
+
+    snap_exp = compute_dividend_yield_bands_from_series(
+        expensive_series, etf_symbol="SCHD", name="红利ETF"
+    )
+    assert snap_exp.effective_percentile_pct is not None
+    assert snap_exp.effective_percentile_pct > Decimal("70")
+    assert snap_exp.temperature_zone == "偏高"
+
 

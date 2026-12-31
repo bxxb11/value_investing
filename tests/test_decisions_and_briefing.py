@@ -281,3 +281,76 @@ def test_daily_briefing_includes_per_account_breakdown_and_roth_ira() -> None:
     assert "Robinhood Roth IRA (ROTH-202) [Roth IRA]: 净值 $20,000.00 (25.0%)" in doc.text_body
 
 
+def test_daily_briefing_watchlist_and_prd_v1_8_wakeups() -> None:
+    from investment_agent.data_sources.market_data import fetch_core_index_valuations
+    from investment_agent.knowledge.models import DossierSummary
+    from investment_agent.pdi.models import SatelliteGateStatus
+
+    constitution = load_constitution("config/investment_constitution.yaml")
+    snap = _healthy_snapshot(voo_price=Decimal("530"))
+    etf_vals = fetch_core_index_valuations(offline=True)
+
+    d_watch = DossierSummary(
+        symbol="MCD",
+        status="healthy",
+        asset_track="SATELLITE_STOCK",
+        percentile_confidence="HIGH",
+        buy_zone_price=Decimal("260"),
+        starter_buy_price=Decimal("290"),
+        fair_value_mid_price=Decimal("310"),
+        trim_zone_price=Decimal("380"),
+        estimated_5y_irr_pct=Decimal("12.0"),
+        last_reviewed=date(2026, 11, 20),
+        valid_until=date(2027, 2, 20),
+    )
+
+    # 1. Watchlist GREEN_STARTER wakes briefing + renders Watchlist card & 4 Display-Only ETFs
+    pdi_wl = evaluate_portfolio_decisions(
+        snap,
+        constitution,
+        dossiers={"MCD": d_watch},
+        watchlist_prices={"MCD": Decimal("275")},
+    )
+    doc_wl = generate_daily_briefing(
+        snap, pdi_wl, constitution, index_valuations=etf_vals
+    )
+    assert doc_wl.is_no_action is False
+    assert "🔭 观察池守夜" in doc_wl.html_body
+    assert "MCD" in doc_wl.html_body
+    assert "Display-Only" in doc_wl.html_body
+    assert "SCHD" in doc_wl.html_body and "VXUS" in doc_wl.html_body
+
+    # 2. EXIT_KILL_CRITERIA on watchlist wakes briefing
+    d_exit = d_watch.model_copy(
+        update={
+            "kill_criteria_triggered": True,
+            "kill_criteria_reasons": ["Franchise moat eroded"],
+        }
+    )
+    pdi_exit = evaluate_portfolio_decisions(
+        snap,
+        constitution,
+        dossiers={"MCD": d_exit},
+        watchlist_prices={"MCD": Decimal("275")},
+    )
+    doc_exit = generate_daily_briefing(snap, pdi_exit, constitution)
+    assert doc_exit.is_no_action is False
+
+    # 3. PROFIT_TAKE_TRIM wakes briefing
+    pdi_trim = pdi_wl.model_copy(
+        update={
+            "recommendations": [
+                r.model_copy(
+                    update={"satellite_gate": SatelliteGateStatus.PROFIT_TAKE_TRIM}
+                )
+                if r.symbol == "MCD"
+                else r
+                for r in pdi_wl.recommendations
+            ]
+        }
+    )
+    doc_trim = generate_daily_briefing(snap, pdi_trim, constitution)
+    assert doc_trim.is_no_action is False
+
+
+

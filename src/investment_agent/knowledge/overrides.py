@@ -93,8 +93,10 @@ def evaluate_override_for_recommendation(
 
     if (
         rec.fundamentals_status == FundamentalsStatus.INVALIDATED
-        or rec.satellite_gate is not None
-        and rec.satellite_gate.value == "CIRCUIT_BREAKER_HOLD"
+        or (
+            rec.satellite_gate is not None
+            and rec.satellite_gate.value in {"CIRCUIT_BREAKER_HOLD", "EXIT_KILL_CRITERIA"}
+        )
     ):
         return OverrideEvaluation(
             override_id=override.id,
@@ -105,9 +107,10 @@ def evaluate_override_for_recommendation(
             effective_status=OverrideStatus.INVALIDATED,
             is_suppressed=False,
             invalidation_reason=(
-                "P2 INVALIDATED / CIRCUIT_BREAKER_HOLD cannot be suppressed by override."
+                "P2 INVALIDATED / CIRCUIT_BREAKER_HOLD / EXIT_KILL_CRITERIA "
+                "cannot be suppressed by override."
             ),
-            note="OVERRIDE INVALIDATED: P2 circuit breaker forces immediate wake-up.",
+            note="OVERRIDE INVALIDATED: P2 circuit breaker / kill-criteria forces wake-up.",
         )
 
     triggers = override.invalidation_triggers
