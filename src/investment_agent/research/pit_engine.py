@@ -394,8 +394,10 @@ def _estimate_5y_irr_pct(
     anchor: MetricPercentileResult,
     guidance: GuidanceAndEstimateMetrics,
     shareholder: ShareholderReturnMetrics,
+    *,
+    market_cap: Decimal | None = None,
 ) -> tuple[Decimal | None, str]:
-    """Estimate deterministic 5Y annualized implied return from growth + yield + reversion."""
+    """Estimate deterministic 5Y annualized implied return without double-counting buybacks."""
     if anchor.current_value is None or anchor.current_value <= Decimal("0"):
         return None, "缺少正值主判锚倍数，无法测算 5Y 隐含回报。"
 
@@ -408,19 +410,33 @@ def _estimate_5y_irr_pct(
     else:
         parts.append("缺中位数倍数(回归=0%)")
 
-    if guidance.implied_eps_growth_pct is not None:
+    has_eps_growth = guidance.implied_eps_growth_pct is not None
+    if has_eps_growth:
         growth_pct = max(-10.0, min(15.0, float(guidance.implied_eps_growth_pct)))
         parts.append(f"隐含EPS增速 {growth_pct:+.2f}%/年")
+        # Consensus per-share EPS growth already captures buyback share reduction; add dividend only
+        div_paid = shareholder.ttm_dividends_paid
+        if (
+            div_paid is not None
+            and div_paid > Decimal("0")
+            and market_cap is not None
+            and market_cap > Decimal("0")
+        ):
+            raw_div_y = (float(div_paid) / float(market_cap)) * 100.0
+            sh_yield_pct = max(0.0, min(8.0, raw_div_y))
+            parts.append(f"股息率 {sh_yield_pct:+.2f}%/年(EPS增速已含回购缩股)")
+        else:
+            sh_yield_pct = 0.0
+            parts.append("缺股息率(0%，EPS增速已含回购缩股)")
     else:
         growth_pct = 5.0
         parts.append("缺EPS增速(保守假设+5.00%/年)")
-
-    if shareholder.net_shareholder_yield_pct is not None:
-        sh_yield_pct = max(-5.0, min(8.0, float(shareholder.net_shareholder_yield_pct)))
-        parts.append(f"净股东回报率 {sh_yield_pct:+.2f}%/年")
-    else:
-        sh_yield_pct = 0.0
-        parts.append("缺净股东回报率(0%)")
+        if shareholder.net_shareholder_yield_pct is not None:
+            sh_yield_pct = max(-5.0, min(8.0, float(shareholder.net_shareholder_yield_pct)))
+            parts.append(f"净股东回报率 {sh_yield_pct:+.2f}%/年")
+        else:
+            sh_yield_pct = 0.0
+            parts.append("缺净股东回报率(0%)")
 
     irr = _q2(Decimal(str(growth_pct + sh_yield_pct + reversion_pct)))
     return irr, f"基于 {anchor.metric}：{' + '.join(parts)}"
@@ -1017,7 +1033,12 @@ def build_research_pack_from_payloads(
         )
     )
     resolved_guidance = guidance_metrics or GuidanceAndEstimateMetrics()
-    est_5y_irr, irr_assump = _estimate_5y_irr_pct(irr_anchor, resolved_guidance, shareholder_return)
+    est_5y_irr, irr_assump = _estimate_5y_irr_pct(
+        irr_anchor,
+        resolved_guidance,
+        shareholder_return,
+        market_cap=current_mkt_cap,
+    )
 
     absolute_sanity = AbsoluteSanityMetrics(
         risk_free_10y_yield_pct=risk_free_10y_yield_pct,

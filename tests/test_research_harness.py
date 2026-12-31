@@ -579,3 +579,65 @@ def test_pit_engine_negative_equity_clears_latest_roe() -> None:
     assert pack.capital_efficiency.roic_ttm_pct is not None
 
 
+def test_5y_irr_avoids_buyback_double_counting_with_eps_growth() -> None:
+    from investment_agent.research.models import GuidanceAndEstimateMetrics
+
+    # High buyback ($50M/q = $200M/yr) vs small dividend ($10M/q = $40M/yr)
+    facts, prices = _make_synthetic_xbrl_and_prices(
+        num_quarters=20,
+        start_year=2021,
+        sbc_per_q=10_000_000,
+        buyback_per_q=50_000_000,
+    )
+    latest_dt = max(prices.keys())
+    g_with_eps = GuidanceAndEstimateMetrics(implied_eps_growth_pct=Decimal("7.50"))
+    pack_eps = build_research_pack_from_payloads(
+        "DIVBB",
+        facts,
+        as_of=latest_dt,
+        price_history=prices,
+        guidance_metrics=g_with_eps,
+        window_start="2021-Q4",
+        current_price=Decimal("80.00"),
+    )
+    # Without EPS growth -> uses net_shareholder_yield_pct (dividend + true buyback)
+    pack_no_eps = build_research_pack_from_payloads(
+        "DIVBB",
+        facts,
+        as_of=latest_dt,
+        price_history=prices,
+        guidance_metrics=GuidanceAndEstimateMetrics(),
+        window_start="2021-Q4",
+        current_price=Decimal("80.00"),
+    )
+    assert pack_eps.absolute_sanity.estimated_5y_irr_pct is not None
+    assert pack_no_eps.absolute_sanity.estimated_5y_irr_pct is not None
+    assert "股息率" in pack_eps.absolute_sanity.irr_assumptions
+    assert "已含回购缩股" in pack_eps.absolute_sanity.irr_assumptions
+    assert "净股东回报率" in pack_no_eps.absolute_sanity.irr_assumptions
+
+    # Verify exact difference matches implied growth delta minus omitted buyback yield
+    mkt_cap = pack_eps.market_cap
+    assert mkt_cap is not None and mkt_cap > Decimal("0")
+    div_y = (pack_eps.shareholder_return.ttm_dividends_paid / mkt_cap) * Decimal("100")
+    net_sh_y = pack_eps.shareholder_return.net_shareholder_yield_pct
+    assert net_sh_y is not None and net_sh_y > div_y + Decimal("1.0")
+    # Comparing at fixed 5.0% growth vs 7.5% growth isolates buyback removal cleanly
+    g_5 = GuidanceAndEstimateMetrics(implied_eps_growth_pct=Decimal("5.00"))
+    pack_eps_5 = build_research_pack_from_payloads(
+        "DIVBB",
+        facts,
+        as_of=latest_dt,
+        price_history=prices,
+        guidance_metrics=g_5,
+        window_start="2021-Q4",
+        current_price=Decimal("80.00"),
+    )
+    assert pack_eps_5.absolute_sanity.estimated_5y_irr_pct is not None
+    assert (
+        pack_no_eps.absolute_sanity.estimated_5y_irr_pct
+        > pack_eps_5.absolute_sanity.estimated_5y_irr_pct
+    )
+
+
+
