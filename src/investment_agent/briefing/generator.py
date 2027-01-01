@@ -29,7 +29,7 @@ from investment_agent.pdi.models import (
     PDIRunResult,
     SatelliteGateStatus,
 )
-from investment_agent.portfolio.snapshot import split_401k_from_snapshot
+from investment_agent.portfolio.snapshot import split_non_decision_from_snapshot
 from investment_agent.quality.gate import find_stale_broker_snapshots
 from investment_agent.strategy import (
     DCARoutingPlan,
@@ -762,12 +762,17 @@ def _compute_account_summaries(snapshot: PortfolioSnapshot) -> list[dict[str, ob
     return summaries
 
 
-def _render_accounts_breakdown_html(snapshot: PortfolioSnapshot) -> str:
+def _render_accounts_breakdown_html(
+    snapshot: PortfolioSnapshot,
+    *,
+    non_decision_brokers: set[str] | None = None,
+) -> str:
     summaries = _compute_account_summaries(snapshot)
     if not summaries:
         return ""
+    excluded_brokers = non_decision_brokers if non_decision_brokers is not None else {"schwab"}
 
-    # Broker-level rollup strip when >= 2 brokers are present (e.g. Robinhood + Fidelity)
+    # Broker-level rollup strip when >= 2 brokers are present (e.g. Robinhood + Fidelity + Schwab)
     broker_totals: dict[str, dict[str, object]] = {}
     for item in summaries:
         b = str(item.get("broker") or "other")
@@ -823,21 +828,30 @@ def _render_accounts_breakdown_html(snapshot: PortfolioSnapshot) -> str:
         acct_type = item["account_type"]
         assert isinstance(acct_type, AccountType)
         acct_name = str(item["account_name"])
+        broker_key = str(item.get("broker") or "").lower()
         is_401k = "401(k)" in acct_name.lower() or "401k" in acct_name.lower()
+        is_excluded_broker = broker_key in excluded_brokers
+        is_overview_only = is_401k or is_excluded_broker
         if is_401k:
             badge_label, badge_bg, badge_fg = ("401(k) · 仅概览", "#FEF3C7", "#92400E")
+            overview_note = "雇主 401(k) 计划仅保留于资产总览，不参与个股/ETF 仓位计算与交易决策。"
+        elif is_excluded_broker:
+            b_disp = broker_key.capitalize() or "非决策"
+            badge_label, badge_bg, badge_fg = (f"{b_disp} · 仅概览", "#FEF3C7", "#92400E")
+            overview_note = f"{b_disp} 账户仅保留于资产总览，不参与个股/ETF 仓位计算与交易决策。"
         else:
             badge_label, badge_bg, badge_fg = _account_tax_badge(acct_type)
+            overview_note = ""
         acct_nlv = Decimal(str(item["nlv"]))
         invested = Decimal(str(item["invested_value"]))
         cash_val = Decimal(str(item["cash_value"]))
         pct_total = Decimal(str(item["pct_of_total"]))
         acct_positions: list[Position] = item["positions"]  # type: ignore[assignment]
 
-        if is_401k:
+        if is_overview_only:
             holdings_html = (
                 '<div style="margin-top:5px;font-size:11px;color:#64748B;">'
-                '雇主 401(k) 计划仅保留于资产总览，不参与个股/ETF 仓位计算与交易决策。</div>'
+                f'{escape(overview_note)}</div>'
             )
             blocks.append(
                 '<div style="background:#FFFBEB;border:1px solid #FDE68A;border-radius:8px;'
@@ -957,27 +971,48 @@ def _render_accounts_breakdown_html(snapshot: PortfolioSnapshot) -> str:
         '<div style="font-size:14px;font-weight:700;color:#0F172A;margin-bottom:4px;">'
         '🏦 分账户概览与持仓明细</div>'
         '<div style="font-size:11px;color:#64748B;">'
-        '上方为跨券商总汇总；以下按券商小计及各独立账户（Taxable / Roth IRA / 401(k)）展示。</div>'
+        '上方为跨券商总汇总；以下按券商小计及各独立账户（Taxable / Roth IRA / 仅概览）展示。</div>'
         f'{broker_strip_html}'
         f'{"".join(blocks)}'
         '</div>'
     )
 
 
-def _build_accounts_breakdown_text(snapshot: PortfolioSnapshot) -> list[str]:
+def _build_accounts_breakdown_text(
+    snapshot: PortfolioSnapshot,
+    *,
+    non_decision_brokers: set[str] | None = None,
+) -> list[str]:
     summaries = _compute_account_summaries(snapshot)
     if not summaries:
         return []
+    excluded_brokers = non_decision_brokers if non_decision_brokers is not None else {"schwab"}
     lines = ["", "分账户概览与持仓明细："]
     for item in summaries:
         acct_type = item["account_type"]
         assert isinstance(acct_type, AccountType)
-        badge_label, _, _ = _account_tax_badge(acct_type)
         acct_name = str(item["account_name"])
+        broker_key = str(item.get("broker") or "").lower()
+        is_401k = "401(k)" in acct_name.lower() or "401k" in acct_name.lower()
+        is_excluded_broker = broker_key in excluded_brokers
         acct_nlv = Decimal(str(item["nlv"]))
         invested = Decimal(str(item["invested_value"]))
         cash_val = Decimal(str(item["cash_value"]))
         pct_total = Decimal(str(item["pct_of_total"]))
+        if is_401k:
+            lines.append(
+                f"* {acct_name} [401(k) · 仅概览]: 净值 {_fmt_usd(acct_nlv)} ({pct_total:.1f}%)"
+            )
+            lines.append("  说明: 雇主 401(k) 计划仅保留于资产总览，不纳入决策。")
+            continue
+        if is_excluded_broker:
+            b_disp = broker_key.capitalize() or "非决策"
+            lines.append(
+                f"* {acct_name} [{b_disp} · 仅概览]: 净值 {_fmt_usd(acct_nlv)} ({pct_total:.1f}%)"
+            )
+            lines.append(f"  说明: {b_disp} 账户仅保留于资产总览，不纳入决策。")
+            continue
+        badge_label, _, _ = _account_tax_badge(acct_type)
         acct_positions: list[Position] = item["positions"]  # type: ignore[assignment]
         lines.append(
             f"* {acct_name} [{badge_label}]: 净值 {_fmt_usd(acct_nlv)} ({pct_total:.1f}%) | "
@@ -1522,7 +1557,15 @@ def generate_daily_briefing(
     """Render a 30-second Chinese executive daily briefing with smart 3-tier escalation."""
     safe_dashboard_url = _sanitize_dashboard_url(dashboard_url)
     dashboard_cta_html = _render_dashboard_cta_html(safe_dashboard_url)
-    auto_decision_snap, k401_nlv = split_401k_from_snapshot(snapshot)
+    non_decision_broker_set = {
+        b.strip().lower()
+        for b in constitution.confirmed_baseline.non_decision_brokers
+        if b.strip()
+    }
+    auto_decision_snap, non_decision_nlv = split_non_decision_from_snapshot(
+        snapshot,
+        non_decision_brokers=non_decision_broker_set,
+    )
     effective_decision_snapshot = (
         decision_snapshot if decision_snapshot is not None else auto_decision_snap
     )
@@ -1592,8 +1635,13 @@ def generate_daily_briefing(
         list(knowledge_context.woken_overrides) if knowledge_context is not None else []
     )
 
+    decision_basis_dates = {
+        k: v
+        for k, v in snapshot.broker_basis_dates.items()
+        if k.lower() not in non_decision_broker_set
+    }
     stale_brokers = find_stale_broker_snapshots(
-        snapshot.broker_basis_dates,
+        decision_basis_dates,
         reference_date=snapshot.as_of.date(),
         max_age_days=30,
     )
@@ -1728,9 +1776,9 @@ def generate_daily_briefing(
     k401_scope_html = (
         f'<div style="margin-top:8px;padding:6px 10px;background:#FFFBEB;'
         f'border:1px solid #FDE68A;border-radius:6px;font-size:11px;color:#92400E;">'
-        f'📌 概览含 401(k) {_fmt_usd(k401_nlv)}；以下核心仓位、DCA 与风控决策仅计入可交易账户 '
+        f'📌 概览含非决策账户 {_fmt_usd(non_decision_nlv)}；以下核心仓位、DCA 与风控决策仅计入可交易账户 '
         f'<strong>{_fmt_usd(effective_decision_snapshot.net_liquidation_value)}</strong>。</div>'
-        if k401_nlv > Decimal("0")
+        if non_decision_nlv > Decimal("0")
         else ""
     )
 
@@ -1788,7 +1836,10 @@ def generate_daily_briefing(
             '</div>'
         )
 
-    accounts_html = _render_accounts_breakdown_html(snapshot)
+    accounts_html = _render_accounts_breakdown_html(
+        snapshot,
+        non_decision_brokers=non_decision_broker_set,
+    )
     triggers_html = _render_review_triggers_html(knowledge_context)
     tax_html = _render_tax_saving_html(tax_report)
     countdown_days = constitution.tax_profile.year_end_countdown_days
@@ -1890,7 +1941,12 @@ def generate_daily_briefing(
                 f"历史分位 {pct_t} [{iv.temperature_zone}]{band_txt}"
             )
 
-    text_lines.extend(_build_accounts_breakdown_text(snapshot))
+    text_lines.extend(
+        _build_accounts_breakdown_text(
+            snapshot,
+            non_decision_brokers=non_decision_broker_set,
+        )
+    )
 
     if knowledge_context is not None and knowledge_context.review_triggers:
         text_lines.append("")

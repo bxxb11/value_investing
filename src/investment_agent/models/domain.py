@@ -15,6 +15,7 @@ class Broker(StrEnum):
 
     FIDELITY = "fidelity"
     ROBINHOOD = "robinhood"
+    SCHWAB = "schwab"
 
 
 class AccountType(StrEnum):

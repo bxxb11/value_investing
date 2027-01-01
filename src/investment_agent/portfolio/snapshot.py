@@ -27,6 +27,7 @@ def refresh_snapshot_with_market_prices(
     *,
     reference_date: date | None = None,
     as_of: datetime | None = None,
+    non_decision_brokers: Iterable[str] | None = None,
 ) -> PortfolioSnapshot:
     """Re-price a persisted PortfolioSnapshot using fresh closing prices.
 
@@ -68,14 +69,18 @@ def refresh_snapshot_with_market_prices(
             )
         )
 
-    k401_ids = {acct.account_id for acct in base_snapshot.accounts if is_401k_account(acct)}
+    excluded_ids = {
+        acct.account_id
+        for acct in base_snapshot.accounts
+        if is_non_decision_account(acct, non_decision_brokers=non_decision_brokers)
+    }
     ref_day = reference_date or (as_of or base_snapshot.as_of).date()
     effective_prices = list(market_prices)
     seen_price_syms = set(price_by_symbol.keys())
     for pos in refreshed_positions:
         sym = pos.symbol.upper()
         if (
-            pos.account_id in k401_ids
+            pos.account_id in excluded_ids
             and sym not in seen_price_syms
             and pos.market_price is not None
         ):
@@ -168,40 +173,56 @@ def build_portfolio_snapshot(
     )
 
 
+DEFAULT_NON_DECISION_BROKERS: frozenset[str] = frozenset({"schwab"})
+
+
 def is_401k_account(account: Account) -> bool:
     """Return True if an account represents an employer 401(k) plan."""
     combined = f"{account.account_name} {account.account_id}".lower()
     return "401(k)" in combined or "401k" in combined
 
 
-def split_401k_from_snapshot(
-    snapshot: PortfolioSnapshot,
-) -> tuple[PortfolioSnapshot, Decimal]:
-    """Return (investable_snapshot_without_401k, k401_total_nlv).
+def is_non_decision_account(
+    account: Account,
+    *,
+    non_decision_brokers: Iterable[str] | None = None,
+) -> bool:
+    """Return True if an account is overview-only (401(k) or excluded broker like Schwab)."""
+    if is_401k_account(account):
+        return True
+    excluded = (
+        {b.strip().lower() for b in non_decision_brokers if b.strip()}
+        if non_decision_brokers is not None
+        else DEFAULT_NON_DECISION_BROKERS
+    )
+    return account.broker.value.lower() in excluded
 
-    401(k) employer plans are kept in portfolio overview/account rollups, but excluded
-    from ETF/equity strategy routing, rebalancing, and PDI decision calculations.
-    """
-    k401_ids = {acct.account_id for acct in snapshot.accounts if is_401k_account(acct)}
-    if not k401_ids:
+
+def _split_excluded_accounts_from_snapshot(
+    snapshot: PortfolioSnapshot,
+    excluded_ids: set[str],
+    *,
+    excluded_brokers: set[str] | None = None,
+) -> tuple[PortfolioSnapshot, Decimal]:
+    if not excluded_ids:
         return snapshot, Decimal("0")
 
-    k401_invested = sum(
-        (p.market_value for p in snapshot.positions if p.account_id in k401_ids),
+    excluded_invested = sum(
+        (p.market_value for p in snapshot.positions if p.account_id in excluded_ids),
         Decimal("0"),
     )
-    k401_cash = sum(
-        (c.amount for c in snapshot.cash_balances if c.account_id in k401_ids),
+    excluded_cash = sum(
+        (c.amount for c in snapshot.cash_balances if c.account_id in excluded_ids),
         Decimal("0"),
     )
-    k401_nlv = (k401_invested + k401_cash).quantize(Decimal("0.0001"))
+    excluded_nlv = (excluded_invested + excluded_cash).quantize(Decimal("0.0001"))
 
-    kept_accounts = [a for a in snapshot.accounts if a.account_id not in k401_ids]
-    kept_positions = [p for p in snapshot.positions if p.account_id not in k401_ids]
-    kept_cash = [c for c in snapshot.cash_balances if c.account_id not in k401_ids]
+    kept_accounts = [a for a in snapshot.accounts if a.account_id not in excluded_ids]
+    kept_positions = [p for p in snapshot.positions if p.account_id not in excluded_ids]
+    kept_cash = [c for c in snapshot.cash_balances if c.account_id not in excluded_ids]
     kept_syms = {p.symbol.upper() for p in kept_positions}
-    k401_only_syms = {
-        p.symbol.upper() for p in snapshot.positions if p.account_id in k401_ids
+    excluded_only_syms = {
+        p.symbol.upper() for p in snapshot.positions if p.account_id in excluded_ids
     } - kept_syms
     ref_date = snapshot.as_of.date()
     kept_prices = [
@@ -223,17 +244,61 @@ def split_401k_from_snapshot(
         extra_dq_issues=[
             i
             for i in snapshot.dq_report.issues
-            if i.account_id not in k401_ids
-            and (i.symbol is None or i.symbol.upper() not in k401_only_syms)
+            if i.account_id not in excluded_ids
+            and (i.symbol is None or i.symbol.upper() not in excluded_only_syms)
         ],
         as_of=snapshot.as_of,
         reference_date=ref_date,
     )
+    kept_basis_dates = {
+        k: v
+        for k, v in snapshot.broker_basis_dates.items()
+        if not excluded_brokers or k.lower() not in excluded_brokers
+    }
     filtered = filtered.model_copy(
         update={
-            "broker_basis_dates": dict(snapshot.broker_basis_dates),
+            "broker_basis_dates": kept_basis_dates,
             "net_external_contributions": snapshot.net_external_contributions,
         }
     )
-    return filtered, k401_nlv
+    return filtered, excluded_nlv
+
+
+def split_401k_from_snapshot(
+    snapshot: PortfolioSnapshot,
+) -> tuple[PortfolioSnapshot, Decimal]:
+    """Return (investable_snapshot_without_401k, k401_total_nlv).
+
+    401(k) employer plans are kept in portfolio overview/account rollups, but excluded
+    from ETF/equity strategy routing, rebalancing, and PDI decision calculations.
+    """
+    k401_ids = {acct.account_id for acct in snapshot.accounts if is_401k_account(acct)}
+    return _split_excluded_accounts_from_snapshot(snapshot, k401_ids)
+
+
+def split_non_decision_from_snapshot(
+    snapshot: PortfolioSnapshot,
+    *,
+    non_decision_brokers: Iterable[str] | None = None,
+) -> tuple[PortfolioSnapshot, Decimal]:
+    """Return (decision_snapshot, non_decision_total_nlv).
+
+    Excludes 401(k) employer plans and configured overview-only brokers (default: schwab)
+    from strategy routing, rebalancing, PDI decisions, DQ blocking, and staleness checks.
+    """
+    excluded_brokers = (
+        {b.strip().lower() for b in non_decision_brokers if b.strip()}
+        if non_decision_brokers is not None
+        else set(DEFAULT_NON_DECISION_BROKERS)
+    )
+    excluded_ids = {
+        acct.account_id
+        for acct in snapshot.accounts
+        if is_non_decision_account(acct, non_decision_brokers=excluded_brokers)
+    }
+    return _split_excluded_accounts_from_snapshot(
+        snapshot,
+        excluded_ids,
+        excluded_brokers=excluded_brokers,
+    )
 

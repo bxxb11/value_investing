@@ -207,18 +207,19 @@ def run_data_quality_gate(
                 AccountType.TRADITIONAL_IRA,
                 AccountType.ROLLOVER_IRA,
             }
+            is_non_blocking_scope = is_tax_advantaged or pos.broker.value.lower() == "schwab"
             issues.append(
                 DataQualityIssue(
                     code="MISSING_COST_BASIS",
                     severity=(
                         DataQualitySeverity.WARNING
-                        if is_tax_advantaged
+                        if is_non_blocking_scope
                         else DataQualitySeverity.CRITICAL
                     ),
                     message=f"Position {pos.symbol} in {pos.account_id} is missing average_cost.",
                     account_id=pos.account_id,
                     symbol=pos.symbol,
-                    blocks_recommendations=not is_tax_advantaged,
+                    blocks_recommendations=not is_non_blocking_scope,
                 )
             )
         if pos.market_price is None:

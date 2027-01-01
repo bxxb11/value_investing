@@ -516,7 +516,7 @@ def test_401k_excluded_from_decisions_and_pnl_shown_in_briefing() -> None:
     html = briefing.html_body
     # 401(k) appears in overview & scope note, but O5L8 is excluded from detailed tables
     assert "401(k) · 仅概览" in html
-    assert "概览含 401(k) $100,000.00" in html
+    assert "概览含非决策账户 $100,000.00" in html
     assert "O5L8" not in html
     # VOO P&L ($10,000.00 and +25.0%) shown in tables
     assert "+$10,000.00" in html
@@ -595,3 +595,171 @@ def test_fetch_sync_market_prices_skips_401k_and_carries_forward_nav() -> None:
     assert by_sym["O5L8"].source == "broker_nav_carryforward"
 
 
+def test_schwab_snaptrade_filter_and_normalization(tmp_path: Path) -> None:
+    def _handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path.endswith("/accounts"):
+            return httpx.Response(
+                200,
+                json=[
+                    {"id": "fid-1", "number": "Z111", "name": "Fidelity", "institution_name": "Fidelity"},
+                    {"id": "sch-1", "number": "S222", "name": "Schwab Ind", "institution_name": "Charles Schwab"},
+                    {"id": "wb-1", "number": "W333", "name": "Webull", "institution_name": "Webull"},
+                ],
+            )
+        if path.endswith("/balances"):
+            return httpx.Response(200, json=[{"currency": {"code": "USD"}, "cash": 1000.0}])
+        if "/positions" in path:
+            if "sch-1" in path:
+                return httpx.Response(
+                    200,
+                    json=[
+                        {
+                            "instrument": {"symbol": "AAPL", "kind": "equity"},
+                            "units": 10,
+                            "price": 200.0,
+                        }
+                    ],
+                )
+            return httpx.Response(200, json=[])
+        return httpx.Response(404)
+
+    settings = tmp_path / "settings.json"
+    settings.write_text(
+        json.dumps(
+            {
+                "activeProfile": "default",
+                "profiles": {"default": {"authMode": "oauth", "oauthAccessToken": "tok"}},
+            }
+        ),
+        encoding="utf-8",
+    )
+    client = SnapTradeReadOnlyClient(
+        settings_path=settings,
+        client=httpx.Client(transport=httpx.MockTransport(_handler)),
+    )
+    bundle = client.fetch_bundle()  # defaults to fidelity,schwab
+    inst_names = [a["institution_name"] for a in bundle["accounts"]]
+    assert inst_names == ["Fidelity", "Charles Schwab"]
+
+    accounts, positions, _ = normalize_snaptrade_bundle(bundle)
+    assert {a.broker for a in accounts} == {Broker.FIDELITY, Broker.SCHWAB}
+    assert any(p.broker == Broker.SCHWAB and p.symbol == "AAPL" for p in positions)
+
+
+def test_schwab_excluded_from_decisions_and_collapsed_in_briefing() -> None:
+    from investment_agent.briefing.generator import generate_daily_briefing
+    from investment_agent.config.constitution import load_constitution
+    from investment_agent.pdi.engine import evaluate_portfolio_decisions
+    from investment_agent.portfolio.snapshot import (
+        refresh_snapshot_with_market_prices,
+        split_non_decision_from_snapshot,
+    )
+
+    as_of = datetime(2026, 12, 30, 16, 0, tzinfo=UTC)
+    stale_as_of = as_of - timedelta(days=45)
+    rh_acct = Account(
+        account_id="robinhood_1",
+        broker=Broker.ROBINHOOD,
+        account_name="Robinhood Individual",
+        account_type=AccountType.TAXABLE,
+    )
+    k401_acct = Account(
+        account_id="fidelity_401k",
+        broker=Broker.FIDELITY,
+        account_name="EMPLOYER 401(K) PLAN",
+        account_type=AccountType.TRADITIONAL_IRA,
+    )
+    schwab_acct = Account(
+        account_id="schwab_999",
+        broker=Broker.SCHWAB,
+        account_name="Individual Brokerage",
+        account_type=AccountType.TAXABLE,
+    )
+    voo_pos = Position(
+        account_id="robinhood_1",
+        broker=Broker.ROBINHOOD,
+        account_type=AccountType.TAXABLE,
+        symbol="VOO",
+        asset_type=AssetType.ETF,
+        quantity=Decimal("100"),
+        average_cost=Decimal("450"),
+        market_price=Decimal("500"),
+        market_value=Decimal("50000"),
+        unrealized_pnl=Decimal("5000"),
+        as_of=as_of,
+        source="robin_stocks:readonly",
+    )
+    k401_pos = Position(
+        account_id="fidelity_401k",
+        broker=Broker.FIDELITY,
+        account_type=AccountType.TRADITIONAL_IRA,
+        symbol="O5L8",
+        asset_type=AssetType.MUTUAL_FUND,
+        quantity=Decimal("100"),
+        market_price=Decimal("200"),
+        market_value=Decimal("20000"),
+        as_of=as_of,
+        source="snaptrade:readonly:fidelity,schwab",
+    )
+    schwab_pos = Position(
+        account_id="schwab_999",
+        broker=Broker.SCHWAB,
+        account_type=AccountType.TAXABLE,
+        symbol="SCHW_HIDDEN",
+        asset_type=AssetType.EQUITY,
+        quantity=Decimal("100"),
+        market_price=Decimal("300"),
+        market_value=Decimal("30000"),
+        as_of=stale_as_of,
+        source="snaptrade:readonly:fidelity,schwab",
+    )
+    full_snap = build_portfolio_snapshot(
+        accounts=[rh_acct, k401_acct, schwab_acct],
+        positions=[voo_pos, k401_pos, schwab_pos],
+        cash_balances=[],
+        market_prices=[
+            MarketPrice(symbol="VOO", price_date=as_of.date(), close_price=Decimal("500"), source="test"),
+            MarketPrice(symbol="O5L8", price_date=as_of.date(), close_price=Decimal("200"), source="test"),
+            MarketPrice(symbol="SCHW_HIDDEN", price_date=as_of.date(), close_price=Decimal("300"), source="test"),
+        ],
+        as_of=as_of,
+        reference_date=as_of.date(),
+    )
+
+    refreshed = refresh_snapshot_with_market_prices(
+        full_snap,
+        [MarketPrice(symbol="VOO", price_date=as_of.date(), close_price=Decimal("510"), source="yfinance")],
+        reference_date=as_of.date(),
+        as_of=as_of,
+        non_decision_brokers=["schwab"],
+    )
+    assert refreshed.dq_report.passed is True
+
+    decision_snap, non_decision_nlv = split_non_decision_from_snapshot(
+        full_snap,
+        non_decision_brokers=["schwab"],
+    )
+    assert non_decision_nlv == Decimal("50000.0000")
+    assert decision_snap.net_liquidation_value == Decimal("50000.0000")
+    assert [p.symbol for p in decision_snap.positions] == ["VOO"]
+    assert "schwab" not in decision_snap.broker_basis_dates
+
+    constitution = load_constitution(Path("config/investment_constitution.yaml"))
+    pdi = evaluate_portfolio_decisions(decision_snap, constitution)
+    assert all(r.symbol != "SCHW_HIDDEN" for r in pdi.recommendations)
+
+    briefing = generate_daily_briefing(
+        full_snap,
+        pdi,
+        constitution,
+        decision_snapshot=decision_snap,
+    )
+    assert "概览含非决策账户 $50,000.00" in briefing.html_body
+    assert "Schwab · 仅概览" in briefing.html_body
+    assert "401(k) · 仅概览" in briefing.html_body
+    assert "SCHW_HIDDEN" not in briefing.html_body
+    assert "SCHW_HIDDEN" not in briefing.text_body
+    # Stale Schwab (45 days old) must NOT trigger observation_mode
+    assert "观察模式" not in briefing.subject
+    assert "观察暂停" not in briefing.text_body

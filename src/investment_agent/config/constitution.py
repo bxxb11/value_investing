@@ -52,6 +52,7 @@ class ConfirmedBaseline(BaseModel):
 
     brokers: list[str] = Field(min_length=1)
     active_brokers: list[str] = Field(default_factory=list)
+    non_decision_brokers: list[str] = Field(default_factory=lambda: ["schwab"])
     portfolio_scale_usd: Decimal = Field(gt=Decimal("0"))
     active_portfolio_scale_usd: Decimal | None = Field(default=None, gt=Decimal("0"))
     risk_profile: str

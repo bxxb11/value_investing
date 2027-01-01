@@ -326,19 +326,26 @@ class SnapTradeReadOnlyClient:
             if own_client:
                 client.close()
 
-    def fetch_bundle(self, *, broker_filter: str | None = "fidelity") -> dict[str, Any]:
+    def fetch_bundle(self, *, broker_filter: str | None = "fidelity,schwab") -> dict[str, Any]:
         """Fetch accounts, per-account balances, and per-account positions."""
         raw_accounts = self._get("/accounts") or []
         if not isinstance(raw_accounts, list):
             raw_accounts = []
 
-        target_broker = (broker_filter or "").strip().lower()
+        raw_filter = (broker_filter or "").strip().lower()
+        target_brokers = [
+            part.strip() for part in raw_filter.split(",") if part.strip()
+        ]
         selected_accounts: list[dict[str, Any]] = []
         for acct in raw_accounts:
             if not isinstance(acct, dict):
                 continue
             inst = str(acct.get("institution_name") or acct.get("institution") or "").lower()
-            if target_broker and target_broker != "all" and target_broker not in inst:
+            if (
+                target_brokers
+                and "all" not in target_brokers
+                and not any(tb in inst for tb in target_brokers)
+            ):
                 continue
             selected_accounts.append(acct)
 
@@ -401,7 +408,9 @@ def _resolve_snaptrade_broker(institution_name: str) -> Broker:
         return Broker.FIDELITY
     if "robinhood" in lowered:
         return Broker.ROBINHOOD
-    return Broker.OTHER
+    if "schwab" in lowered:
+        return Broker.SCHWAB
+    raise ValueError(f"Unsupported SnapTrade institution: {institution_name!r}")
 
 
 def _resolve_snaptrade_account_type(

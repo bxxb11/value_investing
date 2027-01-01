@@ -6,9 +6,13 @@ confirmed_baseline:
   brokers:
     - fidelity
     - robinhood
+    - schwab
   active_brokers:
     - robinhood
     - fidelity
+    - schwab
+  non_decision_brokers:
+    - schwab
   portfolio_scale_usd: 300000
   active_portfolio_scale_usd: 110000
   risk_profile: moderate

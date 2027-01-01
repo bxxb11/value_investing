@@ -97,9 +97,9 @@ from investment_agent.pdi.models import (
 )
 from investment_agent.portfolio.snapshot import (
     build_portfolio_snapshot,
-    is_401k_account,
+    is_non_decision_account,
     refresh_snapshot_with_market_prices,
-    split_401k_from_snapshot,
+    split_non_decision_from_snapshot,
 )
 from investment_agent.storage.repository import SupabaseConfig
 from investment_agent.storage.supabase_repo import SupabasePortfolioRepository
@@ -442,8 +442,9 @@ def _fetch_sync_market_prices(
     ref_date: date,
     sync_source: str,
     market_provider: MarketDataProvider | None = None,
+    non_decision_brokers: list[str] | None = None,
 ) -> list[MarketPrice]:
-    """Fetch live prices for non-401(k) holdings and carry forward broker NAV for gaps."""
+    """Fetch live prices for decision holdings and carry forward broker NAV for non-decision gaps."""
     if not live_prices or not positions:
         return [
             MarketPrice(
@@ -456,9 +457,13 @@ def _fetch_sync_market_prices(
             if pos.market_price is not None
         ]
 
-    k401_ids = {acct.account_id for acct in accounts if is_401k_account(acct)}
+    excluded_ids = {
+        acct.account_id
+        for acct in accounts
+        if is_non_decision_account(acct, non_decision_brokers=non_decision_brokers)
+    }
     provider = market_provider or YFinanceMarketDataProvider()
-    symbols = sorted({pos.symbol for pos in positions if pos.account_id not in k401_ids})
+    symbols = sorted({pos.symbol for pos in positions if pos.account_id not in excluded_ids})
     market_prices = list(provider.fetch_latest_prices(symbols)) if symbols else []
     fetched_syms = {mp.symbol.upper() for mp in market_prices}
     for pos in positions:
@@ -471,7 +476,7 @@ def _fetch_sync_market_prices(
                     close_price=pos.market_price,
                     source=(
                         "broker_nav_carryforward"
-                        if pos.account_id in k401_ids
+                        if pos.account_id in excluded_ids
                         else sync_source
                     ),
                 )
@@ -697,6 +702,7 @@ def _cmd_sync_snaptrade(
         ref_date=ref_date,
         sync_source=sync_source,
         market_provider=market_provider,
+        non_decision_brokers=constitution.confirmed_baseline.non_decision_brokers,
     )
 
     snapshot = build_portfolio_snapshot(
@@ -899,11 +905,16 @@ def _evaluate_portfolio_context(
     sectors, theses, valuations = _load_pdi_inputs(effective_valuations_path)
 
     use_live_prices = (data_source == "supabase") if live_prices is None else live_prices
+    non_decision_brokers = constitution.confirmed_baseline.non_decision_brokers
     if use_live_prices and snapshot.positions:
         provider = market_provider or YFinanceMarketDataProvider()
-        k401_ids = {acct.account_id for acct in snapshot.accounts if is_401k_account(acct)}
+        excluded_ids = {
+            acct.account_id
+            for acct in snapshot.accounts
+            if is_non_decision_account(acct, non_decision_brokers=non_decision_brokers)
+        }
         symbols = sorted(
-            {pos.symbol for pos in snapshot.positions if pos.account_id not in k401_ids}
+            {pos.symbol for pos in snapshot.positions if pos.account_id not in excluded_ids}
         )
         fetched_prices = provider.fetch_latest_prices(symbols) if symbols else []
         missing_sectors = [sym for sym in symbols if sym not in sectors]
@@ -921,11 +932,15 @@ def _evaluate_portfolio_context(
             fetched_prices,
             reference_date=ref_date,
             as_of=refresh_ts,
+            non_decision_brokers=non_decision_brokers,
         )
         if persist_side_effects and active_repo is not None and fetched_prices:
             active_repo.save_market_prices(fetched_prices)
 
-    decision_snapshot, _ = split_401k_from_snapshot(snapshot)
+    decision_snapshot, _ = split_non_decision_from_snapshot(
+        snapshot,
+        non_decision_brokers=non_decision_brokers,
+    )
 
     dca_plan = None
     rebalance_report = None
@@ -1560,9 +1575,14 @@ def _cmd_tax_report(
     use_live_prices = (data_source == "supabase") if live_prices is None else live_prices
     if use_live_prices and snapshot.positions:
         provider = market_provider or YFinanceMarketDataProvider()
-        k401_ids = {acct.account_id for acct in snapshot.accounts if is_401k_account(acct)}
+        non_decision_brokers = constitution.confirmed_baseline.non_decision_brokers
+        excluded_ids = {
+            acct.account_id
+            for acct in snapshot.accounts
+            if is_non_decision_account(acct, non_decision_brokers=non_decision_brokers)
+        }
         symbols = sorted(
-            {pos.symbol for pos in snapshot.positions if pos.account_id not in k401_ids}
+            {pos.symbol for pos in snapshot.positions if pos.account_id not in excluded_ids}
         )
         fetched_prices = provider.fetch_latest_prices(symbols) if symbols else []
         ref_date = as_of_date or date.today()
@@ -1576,6 +1596,7 @@ def _cmd_tax_report(
             fetched_prices,
             reference_date=ref_date,
             as_of=refresh_ts,
+            non_decision_brokers=non_decision_brokers,
         )
 
     rh_txs: list[Transaction] = []
@@ -1806,8 +1827,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     snap_parser.add_argument(
         "--broker",
-        default="fidelity",
-        help="Broker institution filter (default: fidelity; use 'all' for every connected broker).",
+        default="fidelity,schwab",
+        help=(
+            "Broker institution filter (comma-separated, default: fidelity,schwab; "
+            "use 'all' for every connected broker)."
+        ),
     )
     snap_parser.add_argument(
         "--profile",
